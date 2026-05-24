@@ -4,7 +4,7 @@
 #include <string.h>
 
 // 60 points = always 1h window
-// (60pts @ 1min, 30pts @ 2min, 12pts @ 5min visible on graph)
+// (60pts @ 1min, 30pts @ 2min, 12pts @ 5min, 6pts @ 10min visible on graph)
 #define RTC_GRAPH_POINTS 60
 #define RTC_MAGIC_VAL 0xC02A1234u
 

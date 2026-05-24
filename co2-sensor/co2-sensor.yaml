@@ -58,7 +58,7 @@ esphome:
           }
           const char* layout_name = id(current_layout) == 0 ? "CO2+info" : "CO2+graph";
           int s = id(update_interval_secs);
-          const char* interval_name = s == 60 ? "1min" : (s == 120 ? "2min" : "5min");
+          const char* interval_name = s == 60 ? "1min" : (s == 120 ? "2min" : (s == 300 ? "5min" : "10min"));
           ESP_LOGI("boot", "=== Boot #%d === Layout:%s Interval:%s WiFi:%s Buf:%d",
                    rtc_boot_count, layout_name, interval_name,
                    id(wifi_enabled) ? "ON" : "OFF", rtc_count);
@@ -196,7 +196,7 @@ globals:
 
 # Button GPIO39
 # Short click  = switch layout
-# Long press   = change update interval (1→2→5min)
+# Long press   = change update interval (1→2→5→10min)
 # Double click = toggle WiFi ON/OFF
 binary_sensor:
   - platform: gpio
@@ -240,8 +240,8 @@ binary_sensor:
           - OFF for at least 50ms
         then:
           - lambda: |-
-              int intervals[] = {60, 120, 300};
-              id(update_interval_idx) = (id(update_interval_idx) + 1) % 3;
+              int intervals[] = {60, 120, 300, 600};
+              id(update_interval_idx) = (id(update_interval_idx) + 1) % 4;
               id(update_interval_secs) = intervals[id(update_interval_idx)];
               id(last_display_update) = millis() / 1000;
               ESP_LOGI("button", "Interval changed to %ds", id(update_interval_secs));
@@ -551,7 +551,7 @@ display:
         // and e-ink is static between wakes, so any "ago" rendered at draw
         // time would always read ~0s.
         int s = id(update_interval_secs);
-        const char* istr = s == 60 ? "1m" : (s == 120 ? "2m" : "5m");
+        const char* istr = s == 60 ? "1m" : (s == 120 ? "2m" : (s == 300 ? "5m" : "10m"));
         it.print(0, 99, id(font_small), istr);
 
         // WiFi status icon (MDI)
