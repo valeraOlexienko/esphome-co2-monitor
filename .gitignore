@@ -6,3 +6,4 @@ co2-sensor/.esphome/
 co2-sensor/secrets.yaml
 co2-sensor/local.yaml
 co2-sensor/battery-log.json
+tests/build/

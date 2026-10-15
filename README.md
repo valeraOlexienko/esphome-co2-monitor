@@ -39,10 +39,15 @@ Large CO2 reading with temperature and humidity below.
 ### Layout 1 — CO2 + Graph
 1-hour CO2 history graph with 2px lines, 5x5 dots, dotted grid, and current readings.
 
+The history is kept in the ESP32's RTC memory in a section the bootloader never re-initializes, so it survives deep sleep, reboots, watchdog resets and firmware updates. Only unplugging the battery clears it.
+
 ![Layout 1](co2-sensor/layout1.png)
 
 ### Bottom Bar (both layouts)
-`interval | HH:MM` + WiFi icon + BLE icon + battery % with icon
+Interval label (`1m` / `2m` / `5m` / `10m`, or `LOW BATT` below 3.40 V) + WiFi icon + BLE icon + battery % with icon.
+
+- WiFi icon: crossed-out = WiFi mode off, icon = connected, blank = WiFi on but not connected yet
+- Lightning bolt on the battery = USB plugged in (detected via the USB-serial chip, see below)
 
 ## Button Controls
 
@@ -52,9 +57,14 @@ Single physical button (GPIO39) with three actions:
 |--------|----------|
 | **Single click** | Switch display layout (0 ↔ 1) |
 | **Double click** | Toggle WiFi ON/OFF (enables/disables deep sleep) |
-| **Long press** (1-5s) | Cycle measurement interval: 1 min → 2 min → 5 min |
+| **Long press** (1-5s) | Cycle measurement interval: 1 min → 2 min → 5 min → 10 min |
 
-In deep sleep mode, a button press wakes the device and switches layout.
+From deep sleep the chip is off, so a double click cannot be detected. Instead:
+
+| Action while asleep | Function |
+|---------------------|----------|
+| **Tap** | Wake, take a reading, switch layout, sleep again |
+| **Hold ~2 s** (until the screen refreshes) | Wake and turn WiFi ON (device stays awake, OTA possible). The WiFi icon appears once connected. |
 
 ## Operating Modes
 
@@ -66,10 +76,16 @@ In deep sleep mode, a button press wakes the device and switches layout.
 - NTP time sync
 
 ### WiFi OFF (deep sleep)
-- Wakes from deep sleep → measures → updates display → BLE burst (3 packets/6s) → sleeps
-- Wake cycle takes ~12 seconds
+- Wakes from deep sleep → measures → BLE advertises the fresh values while the display refreshes → sleeps
+- Wake cycle takes about 15 seconds (3 s sensor warm-up, 5 s measurement, 5 s display refresh with BLE on air); the WiFi radio is never started on these wakes
+- A safety net sleeps the device after 45 s even if the sensor read fails
 - BLE radio is OFF during sleep
+- Below 3.40 V the device shows `LOW BATT` and sleeps for an hour at a time
+- While USB is plugged in the device stays awake and keeps measuring on the interval
 - Battery life: days to weeks depending on interval
+
+### Battery and charging detection
+The battery divider on GPIO35 measures the cell itself, so the voltage alone cannot tell whether USB is plugged in (the TP4054 charger never lifts the cell above 4.2 V). USB presence is read from GPIO3 (U0RXD) instead: the board's CP2104 USB-serial chip is powered only by USB and holds that line high while plugged in. The percentage uses a Li-ion open-circuit curve with 3.40 V as empty, which is where this board's regulator stops working, and is lightly smoothed across wakes using RTC memory (no flash writes).
 
 ## Home Integration
 
@@ -122,7 +138,10 @@ When WiFi is ON, the device also publishes via ESPHome's native API for integrat
    display_name: "Home"
    fallback_ap_ssid: "co2-sensor-fallback"
    fallback_ap_password: "changeme"
+   usb_keeps_awake: "true"
    ```
+
+   `usb_keeps_awake: "false"` lets the device deep-sleep even while USB is plugged, which is the only way to watch the sleep path over the serial log.
 
 4. Flash via USB (first time):
    ```bash
@@ -131,10 +150,28 @@ When WiFi is ON, the device also publishes via ESPHome's native API for integrat
    esphome run co2-sensor/co2-sensor.yaml
    ```
 
-5. Subsequent updates via OTA (WiFi must be ON — double-click button to enable):
+5. Subsequent updates via OTA (WiFi must be ON — double-click the button while awake, or hold it ~2 s from sleep):
    ```bash
    esphome upload co2-sensor/co2-sensor.yaml --device <your-static-ip>
    ```
+
+## Tests
+
+The pure logic (battery curve and smoothing, USB detection, graph timing and geometry, BTHome packet, RTC ring buffer) lives in `co2-sensor/co2_logic.h` and `co2-sensor/rtc_graph.h` and is covered by host unit tests that need only a C++17 compiler:
+
+```bash
+make -C tests test
+```
+
+CI (`.github/workflows/ci.yml`) runs the unit tests and `esphome config` on every push; a full `esphome compile` job can be started manually from the Actions tab.
+
+## Troubleshooting
+
+- `Error starting measurements` three times right after boot: expected. The ESPHome SCD4x driver starts a measurement by itself at the end of its setup, so the firmware's own trigger hits a busy sensor; the reading that follows 5 s later is valid.
+- The chart cleared: only a power-on does that, i.e. unplugging the battery or pressing the RST button. Reboots, OTA updates and deep sleep keep it.
+- `LOW BATT` in the footer: the cell is below 3.40 V, the device sleeps for an hour at a time until charged.
+- No lightning bolt while charging from a plain USB charger: USB presence is read from the USB-serial chip's TX line; check the `batt:` log line (`gpio3 hi=N/5`) over serial. A reading of 0/5 on a charger means that supply does not drive the line and the bolt only works on a computer port.
+- Watching sleep mode over serial: set `usb_keeps_awake: "false"` in `local.yaml`, flash, double-click to WiFi OFF, and keep the USB cable attached.
 
 ## Case
 
@@ -151,6 +188,7 @@ When WiFi is ON, the device also publishes via ESPHome's native API for integrat
 ```
 co2-sensor/
   co2-sensor.yaml    # Main ESPHome configuration (sensors, display, BLE, deep sleep)
+  co2_logic.h         # Pure logic shared by the firmware and the unit tests
   rtc_graph.h         # RTC-persistent circular buffer for CO2 history
   secrets.yaml        # WiFi/API credentials (not committed)
   local.yaml          # Local network/display settings (not committed)
@@ -159,4 +197,8 @@ co2-sensor/
   layout0.png         # Layout 0 preview
   layout1.png         # Layout 1 preview
   battery-log.json    # Battery consumption test data (not committed)
+tests/
+  test_logic.cpp      # Host unit tests (make -C tests test)
+  Makefile
+.github/workflows/ci.yml  # Unit tests + esphome config on push; compile on demand
 ```

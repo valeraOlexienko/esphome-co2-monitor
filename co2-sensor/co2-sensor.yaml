@@ -5,6 +5,7 @@ esphome:
   friendly_name: CO2 Sensor
   includes:
     - rtc_graph.h
+    - co2_logic.h
   on_boot:
     priority: -100
     then:
@@ -14,19 +15,22 @@ esphome:
           gpio_hold_dis(GPIO_NUM_16);
           gpio_hold_dis(GPIO_NUM_17);
           gpio_deep_sleep_hold_dis();
+          // USB presence sense: the CP2104 USB bridge is bus-powered and drives
+          // U0RXD (GPIO3) HIGH only while USB is plugged. Pull the pin down so it
+          // reads LOW otherwise. (Re-applied every boot: GPIO config is lost in sleep.)
+          gpio_set_pull_mode(GPIO_NUM_3, GPIO_PULLDOWN_ONLY);
           // Diagnostic: capture reset cause + pre-validate RTC state.
-          // Catches brownouts, WDTs, and RTC-SLOW-MEM power loss across sleep.
-          // When magic mismatch indicates a wipe, stash the cause in RTC
-          // vars that survive subsequent OK wakes, so the reason is
-          // retrievable later via WiFi-on log session.
+          // The state lives in .rtc_noinit, so it survives OTA, esp_restart,
+          // watchdog resets and deep sleep; only a power-on (or a layout
+          // change) invalidates it. Stash the cause so it stays readable later.
           {
             esp_reset_reason_t rr = esp_reset_reason();
             esp_sleep_wakeup_cause_t wc = esp_sleep_get_wakeup_cause();
-            bool wiped = (rtc_magic != RTC_MAGIC_VAL);
+            bool wiped = !rtc_is_valid();
             if (wiped) {
-              rtc_last_wipe_reason = (uint8_t)rr;
-              rtc_last_wipe_wakeup = (uint8_t)wc;
-              rtc_last_wipe_boot   = (uint32_t)rtc_boot_count;
+              rtc_state.last_wipe_reason = (uint8_t)rr;
+              rtc_state.last_wipe_wakeup = (uint8_t)wc;
+              rtc_state.last_wipe_boot   = 0;  // counter is garbage when the state is invalid
             }
             auto name_of = [](esp_reset_reason_t r) {
               return r == ESP_RST_POWERON   ? "POWERON"   :
@@ -41,47 +45,53 @@ esphome:
                      "UNKNOWN";
             };
             ESP_LOGW("boot", "reset=%s(%d) wake=%d rtc_boot#=%d buf=%d magic=%s",
-                     name_of(rr), rr, wc, rtc_boot_count, rtc_count,
+                     name_of(rr), rr, wc, wiped ? 0 : rtc_state.boot_count, wiped ? 0 : rtc_state.count,
                      wiped ? "WIPED" : "OK");
             ESP_LOGW("boot", "last_wipe: reason=%s(%d) wake=%d at_boot#=%u",
-                     name_of((esp_reset_reason_t)rtc_last_wipe_reason),
-                     rtc_last_wipe_reason, rtc_last_wipe_wakeup,
-                     (unsigned)rtc_last_wipe_boot);
+                     name_of((esp_reset_reason_t)rtc_state.last_wipe_reason),
+                     rtc_state.last_wipe_reason, rtc_state.last_wipe_wakeup,
+                     (unsigned)rtc_state.last_wipe_boot);
           }
-          rtc_validate();  // Fix garbage RTC after firmware change / power cycle
-          rtc_boot_count++;
+          rtc_validate();  // Reset garbage RTC state after a power-on / layout change
+          rtc_state.boot_count++;
           // Restore battery state from RTC (survives deep sleep)
-          if (rtc_batt_pct > 0) {
-            id(battery_pct) = rtc_batt_pct;
-            id(last_battery_voltage) = rtc_last_batt_v;
-            id(is_charging) = rtc_is_charging;
+          if (rtc_state.last_batt_v > 0.5f) {
+            id(battery_pct) = rtc_state.batt_pct;
+            id(last_battery_voltage) = rtc_state.last_batt_v;
+            id(is_charging) = rtc_state.is_charging;
           }
           const char* layout_name = id(current_layout) == 0 ? "CO2+info" : "CO2+graph";
-          int s = id(update_interval_secs);
-          const char* interval_name = s == 60 ? "1min" : (s == 120 ? "2min" : (s == 300 ? "5min" : "10min"));
           ESP_LOGI("boot", "=== Boot #%d === Layout:%s Interval:%s WiFi:%s Buf:%d",
-                   rtc_boot_count, layout_name, interval_name,
-                   id(wifi_enabled) ? "ON" : "OFF", rtc_count);
-          // Detect button wake — switch layout
-          auto cause = esp_sleep_get_wakeup_cause();
-          if (cause == ESP_SLEEP_WAKEUP_EXT0) {
-            id(current_layout) = (id(current_layout) + 1) % 2;
-            ESP_LOGI("boot", "Button wake — layout switched to %d", id(current_layout));
-          }
+                   rtc_state.boot_count, layout_name,
+                   co2logic::interval_label(id(update_interval_secs)),
+                   id(wifi_enabled) ? "ON" : "OFF", rtc_state.count);
       - lambda: |-
           id(last_display_update) = 0;
           id(last_measurement_time) = 0;
+          id(last_trigger_time) = 0;
           // Set dynamic sleep duration
           id(deep_sleep_ctrl).set_sleep_duration(id(update_interval_secs) * 1000);
-      # Disable WiFi if needed
+      # WiFi stays off at boot (enable_on_boot: false) and is only started when
+      # the device is in WiFi-ON mode, so a deep-sleep wake never touches the radio
       - if:
           condition:
-            lambda: return !id(wifi_enabled);
+            lambda: return id(wifi_enabled);
           then:
-            - wifi.disable:
+            - wifi.enable:
+      # Button wake: decide between "tap = switch layout" and "hold = WiFi ON"
+      # (runs concurrently with the warm-up below; multi-click triggers never
+      # see the wake press because the initial pin state is not a transition)
+      - if:
+          condition:
+            lambda: return esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
+          then:
+            - script.execute: wake_button_gesture
+      # Safety net: if no measurement completes (sensor error), still go to sleep
+      - script.execute: sleep_guard
       # SCD41 warmup (datasheet min 1s, 3s for safety margin)
       - delay: 3s
       # Read battery ADC + trigger CO2 measurement
+      - lambda: id(last_trigger_time) = millis() / 1000;
       - component.update: battery_voltage
       - component.update: scd4x_sensor
 
@@ -94,11 +104,14 @@ logger:
   level: INFO
 
 wifi:
+  id: wifi_component
   ssid: !secret wifi_ssid
   password: !secret wifi_password
   power_save_mode: HIGH
   fast_connect: true
   reboot_timeout: 0s
+  # Radio is started from on_boot only when wifi_enabled is set
+  enable_on_boot: false
   manual_ip:
     static_ip: ${static_ip}
     gateway: ${gateway}
@@ -108,6 +121,19 @@ wifi:
   ap:
     ssid: ${fallback_ap_ssid}
     password: ${fallback_ap_password}
+  # Footer WiFi icon shows the real connection state; refresh when it changes
+  on_connect:
+    - if:
+        condition:
+          lambda: return id(wifi_enabled);
+        then:
+          - script.execute: refresh_display
+  on_disconnect:
+    - if:
+        condition:
+          lambda: return id(wifi_enabled);
+        then:
+          - script.execute: refresh_display
 
 # BLE advertising for BTHome protocol
 esp32_ble:
@@ -141,7 +167,7 @@ time:
           condition:
             lambda: return id(wifi_enabled);
           then:
-            - component.update: epaper_display
+            - script.execute: refresh_display
 
 # Deep sleep: only entered when WiFi is OFF (after BLE burst)
 # Button GPIO39 also wakes device (RTC GPIO)
@@ -173,6 +199,14 @@ globals:
     type: uint32_t
     restore_value: no
     initial_value: '0'
+  - id: last_trigger_time
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: hold_ms
+    type: int
+    restore_value: no
+    initial_value: '0'
   - id: last_battery_voltage
     type: float
     restore_value: no
@@ -193,13 +227,21 @@ globals:
     type: bool
     restore_value: yes
     initial_value: 'true'
+  # From local.yaml: "true" = never deep-sleep while USB is plugged (charging),
+  # "false" = sleep normally on USB so the sleep path can be watched over serial
+  - id: usb_keeps_awake
+    type: bool
+    restore_value: no
+    initial_value: '${usb_keeps_awake}'
 
 # Button GPIO39
 # Short click  = switch layout
 # Long press   = change update interval (1→2→5→10min)
 # Double click = toggle WiFi ON/OFF
+# From deep sleep: tap = wake + switch layout, hold ~1.5 s = wake + WiFi ON
 binary_sensor:
   - platform: gpio
+    id: button_sensor
     pin:
       number: GPIO39
       inverted: true
@@ -227,11 +269,13 @@ binary_sensor:
               then:
                 - wifi.enable:
                 - deep_sleep.prevent: deep_sleep_ctrl
-                - component.update: epaper_display
+                - script.execute: refresh_display
               else:
                 - wifi.disable:
-                - component.update: epaper_display
+                - script.execute: refresh_display
                 - delay: 3s
+                - script.execute: sleep_guard
+                - lambda: id(last_trigger_time) = millis() / 1000;
                 - component.update: battery_voltage
                 - component.update: scd4x_sensor
       # Long press (1-5s) = change interval
@@ -240,12 +284,11 @@ binary_sensor:
           - OFF for at least 50ms
         then:
           - lambda: |-
-              int intervals[] = {60, 120, 300, 600};
-              id(update_interval_idx) = (id(update_interval_idx) + 1) % 4;
-              id(update_interval_secs) = intervals[id(update_interval_idx)];
+              id(update_interval_idx) = co2logic::next_interval_idx(id(update_interval_idx));
+              id(update_interval_secs) = co2logic::interval_secs_for_idx(id(update_interval_idx));
               id(last_display_update) = millis() / 1000;
               ESP_LOGI("button", "Interval changed to %ds", id(update_interval_secs));
-          - component.update: epaper_display
+          - script.execute: refresh_display
       # Short single click = layout change
       - timing:
           - ON for at most 500ms
@@ -255,7 +298,7 @@ binary_sensor:
               id(current_layout) = (id(current_layout) + 1) % 2;
               id(last_display_update) = millis() / 1000;
               ESP_LOGI("button", "Layout switched to %d", id(current_layout));
-          - component.update: epaper_display
+          - script.execute: refresh_display
 
 i2c:
   sda: GPIO21
@@ -263,38 +306,95 @@ i2c:
   scan: false
 
 script:
+  # BTHome v2 advertisement (packet layout + object order: co2_logic.h)
   - id: ble_advertise
     then:
       - lambda: |-
-          std::vector<uint8_t> data;
-          data.push_back(0x40);
-          if (id(co2_value).has_state()) {
-            uint16_t co2 = (uint16_t)id(co2_value).state;
-            data.push_back(0x12);
-            data.push_back(co2 & 0xFF);
-            data.push_back((co2 >> 8) & 0xFF);
-          }
-          if (id(temp_value).has_state()) {
-            int16_t temp = (int16_t)(id(temp_value).state * 100.0f);
-            data.push_back(0x02);
-            data.push_back((uint8_t)(temp & 0xFF));
-            data.push_back((uint8_t)((temp >> 8) & 0xFF));
-          }
-          if (id(humidity_value).has_state()) {
-            uint16_t hum = (uint16_t)(id(humidity_value).state * 100.0f);
-            data.push_back(0x03);
-            data.push_back(hum & 0xFF);
-            data.push_back((hum >> 8) & 0xFF);
-          }
-          data.push_back(0x01);
-          data.push_back((uint8_t)id(battery_pct));
-          std::vector<uint8_t> sd;
-          sd.push_back(0xD2);
-          sd.push_back(0xFC);
-          sd.insert(sd.end(), data.begin(), data.end());
+          uint8_t buf[co2logic::BTHOME_MAX_LEN];
+          size_t n = co2logic::bthome_build(buf, sizeof(buf), id(battery_pct),
+              id(temp_value).has_state(), id(temp_value).state,
+              id(humidity_value).has_state(), id(humidity_value).state,
+              id(co2_value).has_state(), id(co2_value).state);
+          if (n > sizeof(buf)) n = sizeof(buf);
+          std::vector<uint8_t> sd(buf, buf + n);
           if (esphome::esp32_ble::global_ble) {
             esphome::esp32_ble::global_ble->advertising_set_service_data(sd);
           }
+
+  # Collision-safe display refresh for everything except the measurement path:
+  # several requests close together (WiFi connect + SNTP sync, button presses)
+  # collapse into one refresh that starts only when the panel is idle. Calling
+  # component.update directly while a refresh runs blocks the loop for 1 s and
+  # the second update is dropped with "Timeout while displaying image!".
+  - id: refresh_display
+    mode: restart
+    then:
+      - wait_until:
+          condition:
+            lambda: return gpio_get_level(GPIO_NUM_4) == 0;
+          timeout: 4s
+      - component.update: epaper_display
+
+  # The one and only way into deep sleep: hold e-paper pins, set duration, go.
+  - id: enter_sleep
+    mode: single
+    then:
+      # Never hold the e-paper pins while the panel is still refreshing:
+      # wait for BUSY (GPIO4, active high) to drop, with a safety timeout
+      - wait_until:
+          condition:
+            lambda: return gpio_get_level(GPIO_NUM_4) == 0;
+          timeout: 8s
+      - lambda: |-
+          // Hold e-paper GPIO states so display doesn't blank during sleep
+          gpio_hold_en(GPIO_NUM_5);   // CS
+          gpio_hold_en(GPIO_NUM_16);  // RESET
+          gpio_hold_en(GPIO_NUM_17);  // DC
+          gpio_deep_sleep_hold_en();
+          bool critical = co2logic::battery_critical(id(last_battery_voltage), id(is_usb_plugged));
+          uint32_t secs = co2logic::sleep_secs(id(update_interval_secs), critical);
+          ESP_LOGI("sleep", "Entering deep sleep for %u s%s", (unsigned)secs, critical ? " (battery critical)" : "");
+          id(deep_sleep_ctrl).set_sleep_duration(secs * 1000);
+          id(deep_sleep_ctrl).begin_sleep(true);
+
+  # Safety net: a failed SCD41 read must not leave the device awake until the
+  # battery dies. Normal path sleeps ~10 s after boot; this fires at 45 s.
+  - id: sleep_guard
+    mode: restart
+    then:
+      - delay: 45s
+      - if:
+          condition:
+            lambda: return !id(wifi_enabled) && !(id(usb_keeps_awake) && id(is_usb_plugged));
+          then:
+            - lambda: ESP_LOGW("sleep", "No measurement completed in 45 s — sleeping anyway");
+            - script.execute: enter_sleep
+
+  # Button wake from deep sleep: tap = switch layout, hold >= 1.5 s = WiFi ON.
+  - id: wake_button_gesture
+    mode: single
+    then:
+      - lambda: id(hold_ms) = 0;
+      - while:
+          condition:
+            lambda: return id(button_sensor).state && id(hold_ms) < co2logic::WAKE_HOLD_WIFI_MS;
+          then:
+            - delay: 50ms
+            - lambda: id(hold_ms) += 50;
+      - if:
+          condition:
+            lambda: return co2logic::wake_hold_enables_wifi(id(hold_ms));
+          then:
+            - lambda: |-
+                id(wifi_enabled) = true;
+                ESP_LOGI("button", "Wake-and-hold: WiFi ON");
+            - wifi.enable:
+            - deep_sleep.prevent: deep_sleep_ctrl
+            - script.execute: refresh_display
+          else:
+            - lambda: |-
+                id(current_layout) = (id(current_layout) + 1) % 2;
+                ESP_LOGI("button", "Button wake — layout switched to %d", id(current_layout));
 
 sensor:
   - platform: scd4x
@@ -305,51 +405,41 @@ sensor:
         then:
           # Save to RTC circular buffer and update timestamp
           - lambda: |-
-              // Calculate actual elapsed time since last measurement
+              // Elapsed time since the previous reading from the RTC-backed clock
+              // (survives deep sleep); falls back to the configured interval after
+              // a cold boot or a clock jump, capped at 2x interval (co2_logic.h).
               uint32_t now_s = millis() / 1000;
-              uint16_t elapsed = id(last_measurement_time) > 0
-                ? (uint16_t)(now_s - id(last_measurement_time))
-                : (uint16_t)id(update_interval_secs);
-              if (elapsed < 1) elapsed = 1;
-              // Cap to 2x interval — prevents a single sensor glitch from
-              // consuming the entire 1h graph window
-              uint16_t max_step = (uint16_t)(id(update_interval_secs) * 2);
-              if (elapsed > max_step) {
-                ESP_LOGW("co2", "Elapsed %us capped to %us (sensor glitch?)", elapsed, max_step);
-                elapsed = max_step;
+              int64_t now_rtc = rtc_now_s();
+              bool capped = false;
+              uint16_t elapsed = co2logic::graph_step_secs(now_rtc, rtc_state.last_meas_ts,
+                                                           id(update_interval_secs), &capped);
+              rtc_state.last_meas_ts = now_rtc;
+              if (capped) {
+                ESP_LOGW("co2", "Elapsed capped to %us (sensor glitch?)", elapsed);
               }
               rtc_push_co2(x, elapsed);
               id(last_measurement_time) = now_s;
               id(last_display_update) = now_s;
-              ESP_LOGI("co2", "CO2=%.0f ppm, elapsed=%us, buf=%d pts", x, elapsed, rtc_count);
+              ESP_LOGI("co2", "CO2=%.0f ppm, elapsed=%us, buf=%d pts", x, elapsed, rtc_state.count);
           # Wait for temp/humidity to arrive (SCD4x publishes CO2 first)
           - delay: 200ms
-          # Refresh e-paper display
-          - component.update: epaper_display
-          # Wait for e-paper refresh to complete before sleep
-          - delay: 3s
-          # BLE burst: 3 packets over 6s so Pi catches the signal
+          # Put fresh data on air first — advertising keeps running while the
+          # e-paper refreshes, so BLE and the display overlap instead of queueing
           - script.execute: ble_advertise
-          - delay: 3s
-          - script.execute: ble_advertise
-          - delay: 3s
-          - script.execute: ble_advertise
-          # Enter deep sleep if WiFi is OFF
-          - lambda: |-
-              if (!id(wifi_enabled) && !id(is_usb_plugged)) {
-                // Hold e-paper GPIO states so display doesn't blank during sleep
-                gpio_hold_en(GPIO_NUM_5);   // CS
-                gpio_hold_en(GPIO_NUM_16);  // RESET
-                gpio_hold_en(GPIO_NUM_17);  // DC
-                gpio_deep_sleep_hold_en();
-                // Set sleep duration and enter sleep
-                uint32_t dur_ms = id(update_interval_secs) * 1000;
-                ESP_LOGI("sleep", "Entering deep sleep for %d s", id(update_interval_secs));
-                id(deep_sleep_ctrl).set_sleep_duration(dur_ms);
-                id(deep_sleep_ctrl).begin_sleep(true);
-              } else if (id(is_usb_plugged)) {
-                ESP_LOGI("sleep", "USB plugged — staying awake");
-              }
+          # Refresh e-paper display (driver returns before the ~2 s refresh ends)
+          - component.update: epaper_display  # direct: the sleep timing below depends on it
+          # Let the refresh finish and give BLE time on air before sleeping
+          - delay: 5s
+          # Enter deep sleep if WiFi is OFF and not on USB
+          - if:
+              condition:
+                lambda: return !id(wifi_enabled) && !(id(usb_keeps_awake) && id(is_usb_plugged));
+              then:
+                - script.execute: enter_sleep
+              else:
+                - lambda: |-
+                    if (id(is_usb_plugged)) ESP_LOGI("sleep", "USB plugged — staying awake");
+                    else ESP_LOGI("sleep", "WiFi ON — staying awake");
     temperature:
       name: "Temperature"
       id: temp_value
@@ -364,7 +454,9 @@ sensor:
     pin: GPIO35
     id: battery_voltage
     name: "Battery Voltage"
-    attenuation: auto
+    attenuation: 12db
+    samples: 16
+    sampling_mode: avg
     update_interval: never
     filters:
       - multiply: 2.0
@@ -372,58 +464,44 @@ sensor:
       then:
         - lambda: |-
             float v = x;
-            // Li-Ion nonlinear discharge curve
-            const float vtable[] = {4.20f,4.10f,4.00f,3.90f,3.80f,3.70f,3.60f,3.50f,3.40f,3.30f,3.20f};
-            const int   ptable[] = {100,  95,   90,   80,   70,   60,   50,   35,   20,   10,    5};
-            const int tsize = 11;
-            int pct = 5;
-            if (v >= vtable[0]) {
-              pct = 100;
-            } else if (v > vtable[tsize-1]) {
-              for (int i = 0; i < tsize-1; i++) {
-                if (v >= vtable[i+1]) {
-                  float ratio = (v - vtable[i+1]) / (vtable[i] - vtable[i+1]);
-                  pct = ptable[i+1] + (int)(ratio * (ptable[i] - ptable[i+1]));
-                  break;
-                }
-              }
-            }
+            // Curve, smoothing and USB detection live in co2_logic.h (unit-tested)
+            int raw_pct = co2logic::battery_percent_from_voltage(v);
+            int hi = 0;
+            for (int i = 0; i < 5; i++) { hi += gpio_get_level(GPIO_NUM_3); delay(1); }
+            bool usb = co2logic::usb_present_from_samples(hi, 5);
+            int pct = co2logic::battery_percent_smoothed(rtc_state.batt_pct, raw_pct, usb);
+            ESP_LOGI("batt", "V=%.3f pct=%d (raw %d) usb=%d (gpio3 hi=%d/5)", v, pct, raw_pct, usb, hi);
             id(battery_pct) = pct;
-            // USB plugged when battery terminal exceeds Li-ion max (charger holds it higher)
-            id(is_usb_plugged) = (v > 4.25f);
-            id(is_charging) = id(is_usb_plugged);
+            id(is_usb_plugged) = usb;
+            id(is_charging) = usb;
             id(last_battery_voltage) = v;
             // Persist battery state in RTC (survives deep sleep)
-            rtc_batt_pct = pct;
-            rtc_last_batt_v = v;
-            rtc_is_charging = id(is_charging);
+            rtc_state.batt_pct = pct;
+            rtc_state.last_batt_v = v;
+            rtc_state.is_charging = id(is_charging);
 
-# In WiFi-ON (awake) mode: trigger measurement when interval elapses
+# In WiFi-ON (awake) mode: trigger measurement when interval elapses.
+# 10 s tick so the real cadence stays within 10 s of the configured interval.
 interval:
-  - interval: 60s
+  - interval: 10s
     then:
       - if:
           condition:
             lambda: |-
-              if (!id(wifi_enabled) && !id(is_usb_plugged)) return false;
-              if (id(last_measurement_time) == 0) return false;
-              uint32_t now_s = millis() / 1000;
-              return (now_s - id(last_measurement_time)) >= (uint32_t)id(update_interval_secs);
+              if (!id(wifi_enabled) && !(id(usb_keeps_awake) && id(is_usb_plugged))) return false;
+              return co2logic::measurement_due(millis() / 1000, id(last_trigger_time), id(update_interval_secs));
           then:
+            - lambda: id(last_trigger_time) = millis() / 1000;
             - component.update: battery_voltage
             - component.update: scd4x_sensor
-  # Periodic echo of last-wipe diagnostic. Fires while device is awake
-  # (WiFi ON) so the info is retrievable any time a log session attaches.
-  - interval: 60s
+  # Periodic echo of last-wipe diagnostic (every 10 min, only if a wipe was seen)
+  - interval: 600s
     then:
       - lambda: |-
-          if (rtc_last_wipe_reason != 0) {
-            ESP_LOGW("diag", "last_wipe: reason=%d wakeup=%d at_boot#=%u (boot#=%d, buf=%d)",
-                     rtc_last_wipe_reason, rtc_last_wipe_wakeup,
-                     (unsigned)rtc_last_wipe_boot, rtc_boot_count, rtc_count);
-          } else {
-            ESP_LOGI("diag", "no wipe seen yet (boot#=%d, buf=%d)",
-                     rtc_boot_count, rtc_count);
+          if (rtc_state.last_wipe_reason != 0) {
+            ESP_LOGI("diag", "last_wipe: reason=%d wakeup=%d at_boot#=%u (boot#=%d, buf=%d)",
+                     rtc_state.last_wipe_reason, rtc_state.last_wipe_wakeup,
+                     (unsigned)rtc_state.last_wipe_boot, rtc_state.boot_count, rtc_state.count);
           }
 
 spi:
@@ -448,11 +526,9 @@ display:
       {
         const char* status = "";
         if (id(co2_value).has_state()) {
-          float co2 = id(co2_value).state;
-          status = co2 < 800 ? "GOOD" : (co2 < 1200 ? "OK" : "HIGH!");
-        } else if (rtc_count > 0) {
-          float co2 = rtc_get_co2_at(0);
-          status = co2 < 800 ? "GOOD" : (co2 < 1200 ? "OK" : "HIGH!");
+          status = co2logic::co2_status_label(id(co2_value).state);
+        } else if (rtc_state.count > 0) {
+          status = co2logic::co2_status_label(rtc_get_co2_at(0));
         }
         it.print(0, 1, id(font_small), "CO2 | ${display_name}");
         it.print(250 - (int)(strlen(status) * 8), 1, id(font_small), status);
@@ -464,17 +540,17 @@ display:
         if (id(co2_value).has_state()) {
           it.printf(75, 18, id(font_huge), "%.0f", id(co2_value).state);
           it.print(185, 42, id(font_medium), "ppm");
-        } else if (rtc_count > 0) {
+        } else if (rtc_state.count > 0) {
           it.printf(75, 18, id(font_huge), "%.0f", rtc_get_co2_at(0));
           it.print(185, 42, id(font_medium), "ppm");
         } else {
           it.print(30, 30, id(font_medium), "Loading...");
         }
         if (id(temp_value).has_state() && id(humidity_value).has_state()) {
-          char buf[32];
-          sprintf(buf, "%.1fC   %.0f%%", id(temp_value).state, id(humidity_value).state);
-          int tw = strlen(buf) * 9;
-          it.print((250 - tw) / 2, 76, id(font_medium), buf);
+          // Centered by the renderer (the old strlen*9 estimate would miscount
+          // the two-byte UTF-8 degree sign)
+          it.printf(125, 76, id(font_medium), TextAlign::TOP_CENTER, "%.1f°C   %.0f%%",
+                    id(temp_value).state, id(humidity_value).state);
         }
       } else {
         // === LAYOUT 1: CO2 history graph from RTC buffer ===
@@ -482,11 +558,12 @@ display:
         const int GH = GB - GT;       // 59px height
         const int GW = 249;           // graph width (x: 0..249)
         const int CO2_MIN = 390, CO2_MAX = 1800;
+        const int WINDOW_S = 3600;    // 1 h window
 
         // Graph border
         it.rectangle(0, GT, GW + 1, GH + 1);
 
-        if (rtc_count == 0) {
+        if (rtc_state.count == 0) {
           it.print(30, 40, id(font_medium), "Loading...");
         } else {
           // Grid: dotted vertical + dotted horizontal
@@ -500,22 +577,19 @@ display:
           // Draw CO2 history: dots + straight lines between points
           // Use per-point stored intervals for correct time positioning
           int prev_x = -1, prev_y = -1;
-          int pts = rtc_count < RTC_GRAPH_POINTS ? rtc_count : RTC_GRAPH_POINTS;
+          int pts = rtc_state.count < RTC_GRAPH_POINTS ? rtc_state.count : RTC_GRAPH_POINTS;
           long cumulative_secs = 0;
           for (int i = 0; i < pts; i++) {
             // Advance time BEFORE checking value — a skipped point
             // must still consume its time slot on the axis
             if (i > 0) cumulative_secs += rtc_get_step_at(i - 1);
-            int x = GW - (int)(cumulative_secs * GW / 3600);
+            int x = co2logic::graph_x_for_age(cumulative_secs, GW, WINDOW_S);
             if (x < 0) break;  // older than 1h window
 
             float cv = rtc_get_co2_at(i);  // i=0 newest, i=pts-1 oldest
             if (cv <= 0.0f) continue;  // skip invalid but time already advanced
 
-            int ppm = (int)cv;
-            if (ppm < CO2_MIN) ppm = CO2_MIN;
-            if (ppm > CO2_MAX) ppm = CO2_MAX;
-            int y = GB - (ppm - CO2_MIN) * GH / (CO2_MAX - CO2_MIN);
+            int y = co2logic::graph_y_for_ppm((int)cv, GT, GB, CO2_MIN, CO2_MAX);
 
             // Line from this point to previous (newer) point (2px thick)
             if (prev_x >= 0) {
@@ -532,9 +606,9 @@ display:
 
         // Current readings below graph
         float show_co2 = id(co2_value).has_state() ? id(co2_value).state
-                       : (rtc_count > 0 ? rtc_get_co2_at(0) : 0.0f);
+                       : (rtc_state.count > 0 ? rtc_get_co2_at(0) : 0.0f);
         if (show_co2 > 0 && id(temp_value).has_state() && id(humidity_value).has_state()) {
-          it.printf(0, 78, id(font_small), "%.0fppm  %.1fC  %.0f%%",
+          it.printf(0, 78, id(font_small), "%.0fppm  %.1f°C  %.0f%%",
                     show_co2, id(temp_value).state, id(humidity_value).state);
         } else if (show_co2 > 0) {
           it.printf(0, 78, id(font_small), "%.0f ppm", show_co2);
@@ -549,17 +623,20 @@ display:
         // Interval label only — wall-clock omitted because the RTC slow
         // clock drifts across long deep sleep (no SNTP re-sync in WiFi-OFF)
         // and e-ink is static between wakes, so any "ago" rendered at draw
-        // time would always read ~0s.
-        int s = id(update_interval_secs);
-        const char* istr = s == 60 ? "1m" : (s == 120 ? "2m" : (s == 300 ? "5m" : "10m"));
-        it.print(0, 99, id(font_small), istr);
-
-        // WiFi status icon (MDI)
-        int wix = 105, wiy = 98;
-        if (id(wifi_enabled)) {
-          it.print(wix, wiy, id(font_mdi), "\U000F05A9");  // mdi-wifi
+        // time would always read ~0s. Replaced by LOW BATT below 3.40 V.
+        if (co2logic::battery_critical(id(last_battery_voltage), id(is_usb_plugged))) {
+          it.print(0, 99, id(font_small), "LOW BATT");
         } else {
+          it.print(0, 99, id(font_small), co2logic::interval_label(id(update_interval_secs)));
+        }
+
+        // WiFi status icon (MDI): off icon = disabled, wifi icon = connected,
+        // blank = enabled but not (yet) connected
+        int wix = 105, wiy = 98;
+        if (!id(wifi_enabled)) {
           it.print(wix, wiy, id(font_mdi), "\U000F05AA");  // mdi-wifi-off
+        } else if (id(wifi_component).is_connected()) {
+          it.print(wix, wiy, id(font_mdi), "\U000F05A9");  // mdi-wifi
         }
 
         // BLE icon (MDI) — always active

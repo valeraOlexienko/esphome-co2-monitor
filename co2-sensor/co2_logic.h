@@ -1,0 +1,182 @@
+// co2_logic.h — pure, hardware-free logic shared by the firmware lambdas in
+// co2-sensor.yaml and the host unit tests in tests/.
+// Keep this file free of ESPHome / ESP-IDF / Arduino calls so it compiles on
+// any C++17 compiler.
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+namespace co2logic {
+
+// ============================================================================
+// Battery
+// ============================================================================
+
+// Single-cell Li-ion open-circuit voltage curve.
+// 3.40 V is "empty" on the TTGO T5: below that the RT9080 3.3 V regulator
+// drops out and the board's sleep current rises ~30x, so the last tenths of
+// a volt are not usable capacity.
+static const float BATT_V[] = {4.20f, 4.10f, 4.00f, 3.92f, 3.87f, 3.82f, 3.78f,
+                               3.74f, 3.70f, 3.65f, 3.55f, 3.45f, 3.40f};
+static const int   BATT_P[] = {100,   92,    82,    70,    60,    50,    40,
+                               30,    20,    12,    5,     2,     0};
+static const int   BATT_N = 13;
+static const float BATT_EMPTY_V = 3.40f;
+
+// Voltage -> percent, linear between table points, clamped to [0, 100].
+inline int battery_percent_from_voltage(float v) {
+  if (v >= BATT_V[0]) return 100;
+  if (v <= BATT_V[BATT_N - 1]) return 0;
+  for (int i = 0; i < BATT_N - 1; i++) {
+    if (v >= BATT_V[i + 1]) {
+      float ratio = (v - BATT_V[i + 1]) / (BATT_V[i] - BATT_V[i + 1]);
+      return BATT_P[i + 1] + (int) (ratio * (BATT_P[i] - BATT_P[i + 1]) + 0.5f);
+    }
+  }
+  return 0;
+}
+
+// Smooth the displayed percentage across wakes while on battery, using the
+// previous value kept in RTC memory (no flash writes):
+//  - on USB, or with no previous value (cold boot): show the raw value
+//  - small differences (<= 2 points) pass through unchanged
+//  - larger jumps move a quarter of the way, at least one point, so the
+//    display always converges and a single noisy sample cannot swing it.
+inline int battery_percent_smoothed(int prev_pct, int raw_pct, bool on_usb) {
+  if (on_usb || prev_pct <= 0) return raw_pct;
+  int diff = raw_pct - prev_pct;
+  if (diff >= -2 && diff <= 2) return raw_pct;
+  int step = diff > 0 ? (diff + 3) / 4 : -((-diff + 3) / 4);
+  return prev_pct + step;
+}
+
+// USB presence from repeated reads of GPIO3 (U0RXD). The CP2104 USB bridge is
+// bus-powered and holds that line HIGH only while USB is plugged; with the
+// internal pull-down it reads LOW otherwise. Majority of samples decides.
+inline bool usb_present_from_samples(int high_count, int total) {
+  return total > 0 && high_count * 2 > total;
+}
+
+// True when the cell is below the usable floor and nothing is charging it.
+// Requires a real reading (v > 0.5 V) so a cold boot without one is never
+// treated as critical.
+inline bool battery_critical(float v, bool on_usb) {
+  return !on_usb && v > 0.5f && v < BATT_EMPTY_V;
+}
+
+// Deep-sleep length: the configured interval, or one hour when the battery is
+// critical to stretch what is left.
+static const uint32_t CRITICAL_SLEEP_SECS = 3600;
+inline uint32_t sleep_secs(int interval_secs, bool critical) {
+  return critical ? CRITICAL_SLEEP_SECS : (uint32_t) interval_secs;
+}
+
+// ============================================================================
+// Timing
+// ============================================================================
+
+// Seconds between two readings, used as the graph step.
+// Falls back to the configured interval after a cold boot (last == 0) or a
+// clock jump (SNTP sync moves the clock by years), caps at 2x the interval so
+// a glitch cannot eat the whole 1 h window, and is never below 1.
+inline uint16_t graph_step_secs(int64_t now_s, int64_t last_s, int interval_s, bool *capped) {
+  int64_t gap = now_s - last_s;
+  int64_t elapsed = (last_s > 0 && gap > 0 && gap < 86400) ? gap : interval_s;
+  if (elapsed < 1) elapsed = 1;
+  int64_t max_step = (int64_t) interval_s * 2;
+  bool c = elapsed > max_step;
+  if (c) elapsed = max_step;
+  if (capped) *capped = c;
+  return (uint16_t) elapsed;
+}
+
+// WiFi-ON scheduling: a measurement is due once the interval has passed since
+// the last *trigger* (not since the data arrived ~5 s later, which made every
+// cycle one tick late).
+inline bool measurement_due(uint32_t now_s, uint32_t last_trigger_s, int interval_s) {
+  if (last_trigger_s == 0) return false;
+  return (now_s - last_trigger_s) >= (uint32_t) interval_s;
+}
+
+// Button wake from deep sleep: hold at least this long to switch WiFi on,
+// anything shorter switches the layout.
+static const int WAKE_HOLD_WIFI_MS = 1500;
+inline bool wake_hold_enables_wifi(int hold_ms) { return hold_ms >= WAKE_HOLD_WIFI_MS; }
+
+// Long press cycles the measurement interval.
+static const int INTERVALS[] = {60, 120, 300, 600};
+static const int INTERVAL_COUNT = 4;
+inline int next_interval_idx(int idx) {
+  if (idx < 0 || idx >= INTERVAL_COUNT) return 0;
+  return (idx + 1) % INTERVAL_COUNT;
+}
+inline int interval_secs_for_idx(int idx) {
+  return (idx >= 0 && idx < INTERVAL_COUNT) ? INTERVALS[idx] : INTERVALS[0];
+}
+inline const char *interval_label(int secs) {
+  return secs == 60 ? "1m" : (secs == 120 ? "2m" : (secs == 300 ? "5m" : "10m"));
+}
+
+// ============================================================================
+// Display
+// ============================================================================
+
+inline const char *co2_status_label(float co2) {
+  return co2 < 800 ? "GOOD" : (co2 < 1200 ? "OK" : "HIGH!");
+}
+
+// Graph geometry. x: right edge (gw) is "now", a point `age_s` seconds old is
+// further left; negative means older than the window. y: ppm clamped to the
+// axis range, top of the graph is co2_max.
+inline int graph_x_for_age(long age_s, int gw, int window_s) {
+  return gw - (int) (age_s * gw / window_s);
+}
+inline int graph_y_for_ppm(int ppm, int gt, int gb, int co2_min, int co2_max) {
+  if (ppm < co2_min) ppm = co2_min;
+  if (ppm > co2_max) ppm = co2_max;
+  return gb - (ppm - co2_min) * (gb - gt) / (co2_max - co2_min);
+}
+
+// ============================================================================
+// BLE / BTHome v2
+// ============================================================================
+
+// Builds the BTHome v2 service data, UUID 0xFCD2 first (little-endian), then
+// the device-info byte and the measurements in ascending object-id order as
+// the spec requires: 0x01 battery, 0x02 temperature, 0x03 humidity, 0x12 CO2.
+// Returns the number of bytes the packet needs; never writes past `cap`.
+static const size_t BTHOME_MAX_LEN = 2 + 1 + 2 + 3 + 3 + 3;  // 14 bytes
+
+inline size_t bthome_build(uint8_t *out, size_t cap, int battery_pct,
+                           bool has_temp, float temp_c,
+                           bool has_hum, float hum_pct,
+                           bool has_co2, float co2_ppm) {
+  size_t n = 0;
+  auto put = [&](uint8_t b) {
+    if (n < cap) out[n] = b;
+    n++;
+  };
+  put(0xD2); put(0xFC);  // service UUID 0xFCD2
+  put(0x40);             // BTHome v2, unencrypted, regular updates
+  int b = battery_pct < 0 ? 0 : (battery_pct > 100 ? 100 : battery_pct);
+  put(0x01); put((uint8_t) b);
+  if (has_temp) {
+    float scaled = temp_c * 100.0f;
+    int16_t t = (int16_t) (scaled >= 0 ? scaled + 0.5f : scaled - 0.5f);
+    put(0x02); put((uint8_t) (t & 0xFF)); put((uint8_t) ((t >> 8) & 0xFF));
+  }
+  if (has_hum) {
+    float scaled = hum_pct * 100.0f;
+    if (scaled < 0) scaled = 0;
+    uint16_t h = (uint16_t) (scaled + 0.5f);
+    put(0x03); put((uint8_t) (h & 0xFF)); put((uint8_t) ((h >> 8) & 0xFF));
+  }
+  if (has_co2) {
+    float scaled = co2_ppm < 0 ? 0 : co2_ppm;
+    uint16_t c = (uint16_t) (scaled + 0.5f);
+    put(0x12); put((uint8_t) (c & 0xFF)); put((uint8_t) ((c >> 8) & 0xFF));
+  }
+  return n;
+}
+
+}  // namespace co2logic
