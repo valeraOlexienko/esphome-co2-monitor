@@ -137,6 +137,40 @@ inline int graph_y_for_ppm(int ppm, int gt, int gb, int co2_min, int co2_max) {
   return gb - (ppm - co2_min) * (gb - gt) / (co2_max - co2_min);
 }
 
+// Battery icon: width of the black fill inside an icon whose inner area is
+// `inner_w` pixels wide.
+inline int battery_fill_width(int pct, int inner_w) {
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  return (int) ((float) inner_w * pct / 100.0f);
+}
+
+// Charging bolt glyph, 6 px wide x 9 px tall; one byte per row, bit n = column n.
+//   ...##.
+//   ..##..
+//   .##...
+//   #####.
+//   .#####
+//   ...##.
+//   ..##..
+//   .##...
+//   .#....
+static const int BOLT_W = 6;
+static const int BOLT_H = 9;
+static const uint8_t BOLT_ROWS[BOLT_H] = {0x18, 0x0C, 0x06, 0x1F, 0x3E, 0x18, 0x0C, 0x06, 0x02};
+
+inline bool bolt_has_pixel(int col, int row) {
+  if (col < 0 || col >= BOLT_W || row < 0 || row >= BOLT_H) return false;
+  return (BOLT_ROWS[row] >> col) & 1;
+}
+
+// The bolt sits on top of the battery fill, so a single colour vanishes
+// wherever it matches the background (black on black between ~59% and ~81%
+// with the old drawing). Colour each pixel against what is under it: white
+// over the filled part (x < fill_end_x), black over the empty part.
+// Returns true when the bolt pixel at screen column x must be drawn black.
+inline bool bolt_pixel_black(int x, int fill_end_x) { return x >= fill_end_x; }
+
 // ============================================================================
 // BLE / BTHome v2
 // ============================================================================

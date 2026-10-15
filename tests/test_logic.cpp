@@ -233,6 +233,49 @@ static void test_display_helpers() {
   }
 }
 
+static void test_battery_icon() {
+  // Footer battery icon geometry, as drawn in co2-sensor.yaml
+  const int bx = 225, by = 100, bw = 24, bh = 11, inner_w = bw - 2;
+
+  CHECK_EQ(battery_fill_width(0, inner_w), 0);
+  CHECK_EQ(battery_fill_width(100, inner_w), 22);
+  CHECK_EQ(battery_fill_width(61, inner_w), 13);
+  CHECK_EQ(battery_fill_width(150, inner_w), 22);   // clamped
+  CHECK_EQ(battery_fill_width(-5, inner_w), 0);     // clamped
+
+  // The glyph is a real shape that fits inside the icon's inner area
+  int bolt_pixels = 0;
+  for (int r = 0; r < BOLT_H; r++)
+    for (int c = 0; c < BOLT_W; c++)
+      if (bolt_has_pixel(c, r)) bolt_pixels++;
+  CHECK(bolt_pixels >= 15);
+  CHECK(!bolt_has_pixel(-1, 0));
+  CHECK(!bolt_has_pixel(BOLT_W, 0));
+  CHECK(!bolt_has_pixel(0, BOLT_H));
+  const int lx = bx + bw / 2 - 3, ly = by + 1;
+  CHECK(lx >= bx + 1 && lx + BOLT_W - 1 <= bx + bw - 2);
+  CHECK(ly >= by + 1 && ly + BOLT_H - 1 <= by + bh - 2);
+
+  // Regression: the old single-colour bolt was black on black between ~59%
+  // and ~81%. Every bolt pixel must contrast with the pixel under it at every
+  // charge level. The background is derived here from the fill rectangle
+  // (x from bx+1 to bx+fill_w inclusive), independently of the helper.
+  for (int pct = 0; pct <= 100; pct++) {
+    int fill_w = battery_fill_width(pct, inner_w);
+    int fill_end = bx + 1 + fill_w;
+    int invisible = 0;
+    for (int r = 0; r < BOLT_H; r++) {
+      for (int c = 0; c < BOLT_W; c++) {
+        if (!bolt_has_pixel(c, r)) continue;
+        int x = lx + c;
+        bool background_black = x >= bx + 1 && x <= bx + fill_w;
+        if (bolt_pixel_black(x, fill_end) == background_black) invisible++;
+      }
+    }
+    CHECK_EQ(invisible, 0);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // BTHome v2 packet
 // ---------------------------------------------------------------------------
@@ -414,6 +457,7 @@ int main() {
   test_measurement_due();
   test_button_logic();
   test_display_helpers();
+  test_battery_icon();
   test_bthome();
   test_rtc_validate();
   test_rtc_ring_buffer();

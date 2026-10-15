@@ -647,7 +647,7 @@ display:
       {
         int pct = id(battery_pct);
         int bx = 225, by = 100, bw = 24, bh = 11;
-        int fill_w = (int)((float)(bw - 2) * pct / 100.0f);
+        int fill_w = co2logic::battery_fill_width(pct, bw - 2);
         it.printf(193, 99, id(font_small), "%d%%", pct);
         it.filled_rectangle(bx, by, bw, bh, COLOR_OFF);
         if (fill_w > 0)
@@ -655,14 +655,17 @@ display:
         it.rectangle(bx, by, bw, bh);
         it.filled_rectangle(bx + bw, by + 3, 3, 5);
         if (id(is_charging)) {
-          Color bc = (fill_w > (bw-2)*8/10) ? COLOR_OFF : COLOR_ON;
+          // Charging bolt, coloured per pixel against what is under it so it
+          // stays visible at every charge level (co2_logic.h)
+          int fill_end = bx + 1 + fill_w;
           int lx = bx + bw/2 - 3, ly = by + 1;
-          it.line(lx+3, ly,   lx+1, ly+4, bc);
-          it.line(lx+1, ly+4, lx+4, ly+4, bc);
-          it.line(lx+4, ly+4, lx+2, ly+9, bc);
-          it.line(lx+2, ly+9, lx+4, ly+5, bc);
-          it.line(lx+4, ly+5, lx+1, ly+5, bc);
-          it.line(lx+1, ly+5, lx+3, ly,   bc);
+          for (int r = 0; r < co2logic::BOLT_H; r++) {
+            for (int col = 0; col < co2logic::BOLT_W; col++) {
+              if (!co2logic::bolt_has_pixel(col, r)) continue;
+              it.draw_pixel_at(lx + col, ly + r,
+                  co2logic::bolt_pixel_black(lx + col, fill_end) ? COLOR_ON : COLOR_OFF);
+            }
+          }
         }
       }
 
