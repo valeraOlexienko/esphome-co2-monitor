@@ -1,16 +1,35 @@
-# CO2 Monitor
+# DIY E-Ink CO2 Monitor with ESP32, SCD41 and ESPHome
 
-Battery-powered CO2 monitor with e-ink display, BLE broadcasting, and deep sleep for extended battery life.
+[![CI](https://github.com/valeraOlexienko/esphome-co2-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/valeraOlexienko/esphome-co2-monitor/actions/workflows/ci.yml)
+[![ESPHome](https://img.shields.io/badge/ESPHome-2026.3.3-000000?logo=esphome&logoColor=white)](https://esphome.io/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Built with [ESPHome](https://esphome.io/) firmware running on ESP32.
+A battery-powered indoor air quality monitor built from a LilyGo TTGO T5 ESP32 e-paper board and a Sensirion SCD41 CO2 sensor, running [ESPHome](https://esphome.io/). It shows CO2 (ppm), temperature and humidity on a 2.13" e-ink display with a 1-hour CO2 chart, runs for days to weeks on a small LiPo thanks to deep sleep, and broadcasts [BTHome v2](https://bthome.io/) over Bluetooth LE to Apple Home (via Homebridge) and Home Assistant. No cloud.
 
-## Hardware Components
+![DIY e-ink CO2 monitor on a desk showing a 1-hour CO2 chart with 1115 ppm, 20.6 °C and 53% humidity](co2-sensor/device.jpg)
 
-| Component | Model | Purpose |
-|-----------|-------|---------|
-| MCU + Display | [LilyGo TTGO T5 V2.3.1](http://www.lilygo.cn/prod_view.aspx?TypeId=50031&Id=1150) | ESP32 with built-in 2.13" e-ink display (250x122px) |
-| CO2 Sensor | [Sensirion SCD41](https://sensirion.com/products/catalog/SCD41/) | CO2 (400-5000 ppm), temperature, humidity |
-| Battery | 3.7V LiPo | Any single-cell Li-Ion/LiPo with JST connector |
+## Features
+
+- **CO2, temperature and humidity** from a Sensirion SCD41 photoacoustic NDIR sensor (400 to 5000 ppm)
+- **2.13" e-ink display** that keeps showing the last reading without power, with two layouts: a big CO2 number or a 1-hour CO2 chart
+- **Battery-powered with deep sleep**: wakes every 1, 2, 5 or 10 minutes for about 15 seconds per reading
+- **Chart history survives** deep sleep, reboots and OTA firmware updates (ESP32 RTC memory, no flash wear)
+- **Bluetooth LE BTHome v2** broadcast for Home Assistant's BTHome integration and for Apple Home through Homebridge
+- **WiFi mode** with the ESPHome native API for Home Assistant and over-the-air updates
+- **Li-ion battery gauge** tuned to this board, a USB charging indicator and a low-battery mode
+- **One-button control** for the layout, the measurement interval and WiFi
+- No cloud, no app, no account
+- Pure logic covered by host unit tests, CI on every push
+
+## Parts list (BOM)
+
+| Part | Model | Notes |
+|------|-------|-------|
+| ESP32 board with e-ink display | [LilyGo TTGO T5 V2.3.1, 2.13"](https://github.com/Xinyuan-LilyGO/LilyGo-T5-Epaper-Series) | ESP32 with a 250x122 px e-paper display, LiPo charger and JST battery connector |
+| CO2 sensor | [Sensirion SCD41](https://sensirion.com/products/catalog/SCD41/) breakout | CO2, temperature and humidity over I2C |
+| Battery | 3.7 V LiPo | Any single-cell Li-ion/LiPo with a JST connector |
+| Case (optional) | [3D-printable case](#case) | Designed for this board and sensor |
+| Apple Home bridge (optional) | Raspberry Pi with [Homebridge](https://homebridge.io/) | Only needed for Apple Home |
 
 ## Wiring
 
@@ -29,33 +48,35 @@ The e-ink display and button are built into the TTGO T5 board (no extra wiring n
 
 Battery connects to the board's JST battery connector. Voltage is monitored via the built-in voltage divider on GPIO35.
 
-## Display Layouts
+## Display layouts
 
-### Layout 0 — CO2 + Info
+The two screenshots below are rendered from the firmware's drawing code with the same fonts.
+
+### Big number
 Large CO2 reading with temperature and humidity below.
 
-![Layout 0](co2-sensor/layout0.png)
+![E-ink CO2 monitor screen showing 847 ppm CO2, 21.3 °C and 48% humidity, WiFi connected and charging](co2-sensor/layout0.png)
 
-### Layout 1 — CO2 + Graph
-1-hour CO2 history graph with 2px lines, 5x5 dots, dotted grid, and current readings.
+### 1-hour CO2 chart
+CO2 history for the last hour with 2px lines, 5x5 dots, a dotted grid and the current readings below.
+
+![E-ink CO2 monitor screen with a 1-hour CO2 history chart and 847 ppm, 21.3 °C, 48% humidity](co2-sensor/layout1.png)
 
 The history is kept in the ESP32's RTC memory in a section the bootloader never re-initializes, so it survives deep sleep, reboots, watchdog resets and firmware updates. Only unplugging the battery clears it.
 
-![Layout 1](co2-sensor/layout1.png)
-
-### Bottom Bar (both layouts)
+### Status bar (both layouts)
 Interval label (`1m` / `2m` / `5m` / `10m`, or `LOW BATT` below 3.40 V) + WiFi icon + BLE icon + battery % with icon.
 
 - WiFi icon: crossed-out = WiFi mode off, icon = connected, blank = WiFi on but not connected yet
 - Lightning bolt on the battery = USB plugged in (detected via the USB-serial chip, see below)
 
-## Button Controls
+## Button controls
 
 Single physical button (GPIO39) with three actions:
 
 | Action | Function |
 |--------|----------|
-| **Single click** | Switch display layout (0 ↔ 1) |
+| **Single click** | Switch between the big-number and chart layouts |
 | **Double click** | Toggle WiFi ON/OFF (enables/disables deep sleep) |
 | **Long press** (1-5s) | Cycle measurement interval: 1 min → 2 min → 5 min → 10 min |
 
@@ -66,7 +87,7 @@ From deep sleep the chip is off, so a double click cannot be detected. Instead:
 | **Tap** | Wake, take a reading, switch layout, sleep again |
 | **Hold ~2 s** (until the screen refreshes) | Wake and turn WiFi ON (device stays awake, OTA possible). The WiFi icon appears once connected. |
 
-## Operating Modes
+## Operating modes
 
 ### WiFi ON (always awake)
 - Measures CO2/temp/humidity on the configured interval
@@ -87,19 +108,21 @@ From deep sleep the chip is off, so a double click cannot be detected. Instead:
 ### Battery and charging detection
 The battery divider on GPIO35 measures the cell itself, so the voltage alone cannot tell whether USB is plugged in (the TP4054 charger never lifts the cell above 4.2 V). USB presence is read from GPIO3 (U0RXD) instead: the board's CP2104 USB-serial chip is powered only by USB and holds that line high while plugged in. The percentage uses a Li-ion open-circuit curve with 3.40 V as empty, which is where this board's regulator stops working, and is lightly smoothed across wakes using RTC memory (no flash writes).
 
-## Home Integration
+## Home Assistant and Apple Home integration
 
-### BLE → Homebridge → Apple Home
-The device broadcasts sensor data using [BTHome v2](https://bthome.io/) protocol via BLE advertising:
-- CO2 (ppm)
+### Home Assistant
+- **Bluetooth, in every mode:** Home Assistant's built-in [BTHome integration](https://www.home-assistant.io/integrations/bthome/) picks up the broadcasts through a local Bluetooth adapter or an ESPHome Bluetooth proxy in range.
+- **WiFi mode:** the ESPHome native API exposes all sensors, including the battery voltage.
+
+### Apple Home (HomeKit)
+A Raspberry Pi running [Homebridge](https://homebridge.io/) with the [homebridge-bthome](https://github.com/byonchev/homebridge-bthome) plugin receives the broadcasts and exposes the sensors to Apple Home.
+
+### BTHome payload
+The device broadcasts [BTHome v2](https://bthome.io/) service data, unencrypted, in the ascending object-id order the spec requires:
+- Battery (%)
 - Temperature (°C)
 - Humidity (%)
-- Battery (%)
-
-A Raspberry Pi running [Homebridge](https://homebridge.io/) with the [BTHome plugin](https://github.com/nicoh88/homebridge-bthome) receives the broadcasts and exposes the sensors to Apple HomeKit.
-
-### ESPHome Native API
-When WiFi is ON, the device also publishes via ESPHome's native API for integration with [Home Assistant](https://www.home-assistant.io/).
+- CO2 (ppm)
 
 ## Setup
 
@@ -109,7 +132,11 @@ When WiFi is ON, the device also publishes via ESPHome's native API for integrat
 
 ### Steps
 
-1. Clone this repository
+1. Clone this repository:
+   ```bash
+   git clone https://github.com/valeraOlexienko/esphome-co2-monitor.git
+   cd esphome-co2-monitor
+   ```
 
 2. Create `co2-sensor/secrets.yaml`:
    ```yaml
@@ -157,13 +184,27 @@ When WiFi is ON, the device also publishes via ESPHome's native API for integrat
 
 ## Tests
 
-The pure logic (battery curve and smoothing, USB detection, graph timing and geometry, BTHome packet, RTC ring buffer) lives in `co2-sensor/co2_logic.h` and `co2-sensor/rtc_graph.h` and is covered by host unit tests that need only a C++17 compiler:
+The pure logic (battery curve and smoothing, USB detection, charging icon, graph timing and geometry, BTHome packet, RTC ring buffer) lives in `co2-sensor/co2_logic.h` and `co2-sensor/rtc_graph.h` and is covered by host unit tests that need only a C++17 compiler:
 
 ```bash
 make -C tests test
 ```
 
 CI (`.github/workflows/ci.yml`) runs the unit tests and `esphome config` on every push; a full `esphome compile` job can be started manually from the Actions tab.
+
+## FAQ
+
+**How long does the battery last?**
+It depends mostly on the measurement interval: each reading keeps the board awake for about 15 seconds and it deep-sleeps in between. Expect days at a 1-minute interval and weeks at 5 or 10 minutes, scaled by the battery's capacity. The e-ink display needs no power to keep showing the last values.
+
+**Does it work with Home Assistant?**
+Yes. In every mode, Home Assistant's built-in BTHome integration picks up the Bluetooth broadcast through a Bluetooth adapter or an ESPHome Bluetooth proxy in range. In WiFi mode the ESPHome integration also connects directly.
+
+**Does it work with Apple Home / HomeKit?**
+Yes, through Homebridge and the homebridge-bthome plugin running on a device in Bluetooth range, such as a Raspberry Pi.
+
+**How accurate is the CO2 reading?**
+Sensirion specifies the SCD41 at ±40 to 50 ppm plus 2.5 to 5% of the reading, depending on the range, between 400 and 5000 ppm. Automatic self-calibration is enabled (the ESPHome default), so let the sensor see fresh outdoor-level air regularly, for example by airing the room.
 
 ## Troubleshooting
 
@@ -179,13 +220,24 @@ CI (`.github/workflows/ci.yml`) runs the unit tests and `esphome config` on ever
 
 [Tinkercad — CO2 Gadget LilyGo TTGO T5 2.13 + Sensirion SCD41](https://www.tinkercad.com/things/bTNL0jCvHew-co2-gadget-lilygo-ttgo-t5-213-sensirion-scd41)
 
-## Similar Projects
+## Similar projects
 
 - [CO2-Gadget](https://github.com/melkati/CO2-Gadget) — Feature-rich CO2 monitor firmware (Arduino, not ESPHome) with support for multiple sensors and displays. The case design used in this project originates from the CO2-Gadget community.
 
-## Project Structure
+## Credits
+
+- [Terminus TTF](https://files.ax86.net/terminus-ttf/) font by Dimitar Zhekov and Tilman Blumenbach, under the SIL Open Font License 1.1
+- [Material Design Icons](https://pictogrammers.com/library/mdi/) by Pictogrammers, under the Pictogrammers Free License (icons Apache 2.0)
+- Case design by [emariete](https://emariete.com/)
+
+## License
+
+[MIT](LICENSE). The bundled fonts keep their own licenses, listed under Credits.
+
+## Project structure
 
 ```
+LICENSE               # MIT
 co2-sensor/
   co2-sensor.yaml    # Main ESPHome configuration (sensors, display, BLE, deep sleep)
   co2_logic.h         # Pure logic shared by the firmware and the unit tests
@@ -194,8 +246,9 @@ co2-sensor/
   local.yaml          # Local network/display settings (not committed)
   local.yaml.example  # Template for local.yaml
   fonts/              # Terminus + Material Design Icons for e-ink display
-  layout0.png         # Layout 0 preview
-  layout1.png         # Layout 1 preview
+  device.jpg          # Photo of the finished monitor
+  layout0.png         # Big-number layout preview
+  layout1.png         # Chart layout preview
   battery-log.json    # Battery consumption test data (not committed)
 tests/
   test_logic.cpp      # Host unit tests (make -C tests test)
