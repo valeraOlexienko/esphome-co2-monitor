@@ -137,6 +137,21 @@ inline int graph_y_for_ppm(int ppm, int gt, int gb, int co2_min, int co2_max) {
   return gb - (ppm - co2_min) * (gb - gt) / (co2_max - co2_min);
 }
 
+// The oldest point inside the window rarely sits on the left edge: in deep
+// sleep each cycle is the interval plus ~14 s awake, so at 10 min the 6th
+// point back is ~51 min old and the 7th is just outside. The line towards
+// that older point is still drawn, cut at x = 0; stopping at the last point
+// inside left the left part of a full chart blank, as if it had restarted.
+// Returns the y where the segment from (x_old, y_old), x_old < 0, to
+// (x_new, y_new), x_new >= 0, crosses x = 0, rounded to the nearest pixel.
+inline int graph_y_at_left_edge(int x_old, int y_old, int x_new, int y_new) {
+  int den = x_new - x_old;
+  if (den <= 0) return y_new;
+  int num = (y_old - y_new) * x_new;
+  int q = num >= 0 ? (num + den / 2) / den : -((-num + den / 2) / den);
+  return y_new + q;
+}
+
 // Battery icon: width of the black fill inside an icon whose inner area is
 // `inner_w` pixels wide.
 inline int battery_fill_width(int pct, int inner_w) {

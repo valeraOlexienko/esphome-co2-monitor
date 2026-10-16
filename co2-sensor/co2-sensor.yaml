@@ -426,6 +426,13 @@ sensor:
           # Put fresh data on air first — advertising keeps running while the
           # e-paper refreshes, so BLE and the display overlap instead of queueing
           - script.execute: ble_advertise
+          # Never start while another refresh still runs (WiFi connect and time
+          # sync refresh at a WiFi-on boot): the driver would block for 1 s and
+          # drop this frame with "Timeout while displaying image!"
+          - wait_until:
+              condition:
+                lambda: return gpio_get_level(GPIO_NUM_4) == 0;
+              timeout: 4s
           # Refresh e-paper display (driver returns before the ~2 s refresh ends)
           - component.update: epaper_display  # direct: the sleep timing below depends on it
           # Let the refresh finish and give BLE time on air before sleeping
@@ -584,12 +591,22 @@ display:
             // must still consume its time slot on the axis
             if (i > 0) cumulative_secs += rtc_get_step_at(i - 1);
             int x = co2logic::graph_x_for_age(cumulative_secs, GW, WINDOW_S);
-            if (x < 0) break;  // older than 1h window
 
             float cv = rtc_get_co2_at(i);  // i=0 newest, i=pts-1 oldest
             if (cv <= 0.0f) continue;  // skip invalid but time already advanced
 
             int y = co2logic::graph_y_for_ppm((int)cv, GT, GB, CO2_MIN, CO2_MAX);
+
+            if (x < 0) {
+              // Older than the 1 h window: draw the line towards it, cut at
+              // the left edge, then stop (co2logic::graph_y_at_left_edge)
+              if (prev_x >= 0) {
+                int y0 = co2logic::graph_y_at_left_edge(x, y, prev_x, prev_y);
+                it.line(0, y0, prev_x, prev_y);
+                it.line(0, y0 + 1, prev_x, prev_y + 1);
+              }
+              break;
+            }
 
             // Line from this point to previous (newer) point (2px thick)
             if (prev_x >= 0) {

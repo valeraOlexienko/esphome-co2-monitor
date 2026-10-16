@@ -209,7 +209,8 @@ static void test_display_helpers() {
   CHECK_EQ(graph_x_for_age(1800, GW, WINDOW), 125);     // half an hour = middle
   CHECK_EQ(graph_x_for_age(3600, GW, WINDOW), 0);       // one hour = left edge
   // Integer pixel math: anything up to ~14 s past the hour still lands on
-  // x = 0; clearly older points go negative and are skipped by the caller
+  // x = 0; clearly older points go negative and the caller only draws the
+  // line towards the first of them, cut at x = 0 (test_graph_left_edge)
   CHECK(graph_x_for_age(3614, GW, WINDOW) >= 0);
   CHECK(graph_x_for_age(3700, GW, WINDOW) < 0);
   // 10-minute points fill the window with 6 points, 1-minute points with 60
@@ -231,6 +232,38 @@ static void test_display_helpers() {
     CHECK(y >= GT && y <= GB);
     prev_y = y;
   }
+}
+
+static void test_graph_left_edge() {
+  const int GW = 249, WINDOW = 3600;
+  // Regression (photo of a full chart at 10 min in deep sleep): each cycle is
+  // the interval plus the time awake, ~614 s, so the 7th point is just outside
+  // the window and the line used to stop at the 6th, 37 px from the left edge
+  CHECK_EQ(graph_x_for_age(614 * 5, GW, WINDOW), 37);
+  CHECK(graph_x_for_age(614 * 6, GW, WINDOW) < 0);
+
+  CHECK_EQ(graph_y_at_left_edge(-5, 30, 37, 30), 30);   // flat line keeps its level
+  CHECK_EQ(graph_y_at_left_edge(-10, 20, 10, 40), 30);  // halfway, both directions
+  CHECK_EQ(graph_y_at_left_edge(-10, 40, 10, 20), 30);
+  CHECK_EQ(graph_y_at_left_edge(-1, 16, 2, 75), 36);    // 35.67 rounds to nearest
+  CHECK_EQ(graph_y_at_left_edge(-1, 75, 2, 16), 55);    // 55.33
+  CHECK_EQ(graph_y_at_left_edge(-7, 60, 0, 25), 25);    // newer point on the edge
+  CHECK_EQ(graph_y_at_left_edge(0, 60, 40, 25), 60);    // older point on the edge
+  CHECK_EQ(graph_y_at_left_edge(5, 60, 5, 25), 25);     // degenerate: no division by 0
+
+  // Always between the two points, for every position the window can produce
+  // (steps are capped at 2x the interval, so x_old stays above -90)
+  int outside = 0;
+  for (int x_old = -90; x_old < 0; x_old++)
+    for (int x_new = 0; x_new <= GW; x_new += 7)
+      for (int y_old = 16; y_old <= 75; y_old += 3)
+        for (int y_new = 16; y_new <= 75; y_new += 3) {
+          int y = graph_y_at_left_edge(x_old, y_old, x_new, y_new);
+          int lo = y_old < y_new ? y_old : y_new;
+          int hi = y_old < y_new ? y_new : y_old;
+          if (y < lo || y > hi) outside++;
+        }
+  CHECK_EQ(outside, 0);
 }
 
 static void test_battery_icon() {
@@ -457,6 +490,7 @@ int main() {
   test_measurement_due();
   test_button_logic();
   test_display_helpers();
+  test_graph_left_edge();
   test_battery_icon();
   test_bthome();
   test_rtc_validate();
