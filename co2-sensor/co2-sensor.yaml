@@ -351,7 +351,7 @@ script:
           gpio_hold_en(GPIO_NUM_16);  // RESET
           gpio_hold_en(GPIO_NUM_17);  // DC
           gpio_deep_sleep_hold_en();
-          bool critical = co2logic::battery_critical(id(last_battery_voltage), id(is_usb_plugged));
+          bool critical = co2logic::battery_critical(id(last_battery_voltage), id(is_charging));
           uint32_t secs = co2logic::sleep_secs(id(update_interval_secs), critical);
           ESP_LOGI("sleep", "Entering deep sleep for %u s%s", (unsigned)secs, critical ? " (battery critical)" : "");
           id(deep_sleep_ctrl).set_sleep_duration(secs * 1000);
@@ -473,14 +473,29 @@ sensor:
             float v = x;
             // Curve, smoothing and USB detection live in co2_logic.h (unit-tested)
             int raw_pct = co2logic::battery_percent_from_voltage(v);
-            int hi = 0;
-            for (int i = 0; i < 5; i++) { hi += gpio_get_level(GPIO_NUM_3); delay(1); }
-            bool usb = co2logic::usb_present_from_samples(hi, 5);
-            int pct = co2logic::battery_percent_smoothed(rtc_state.batt_pct, raw_pct, usb);
-            ESP_LOGI("batt", "V=%.3f pct=%d (raw %d) usb=%d (gpio3 hi=%d/5)", v, pct, raw_pct, usb, hi);
+            // GPIO3 read two ways (co2logic::usb_sense): with the pull-down a
+            // computer drives it high; released for 20 us after being pulled
+            // low, a wall charger's suspended CP2104 lifts it weakly
+            int strong = 0, weak = 0;
+            for (int i = 0; i < 5; i++) { strong += gpio_get_level(GPIO_NUM_3); delay(1); }
+            for (int i = 0; i < 5; i++) {
+              gpio_set_pull_mode(GPIO_NUM_3, GPIO_FLOATING);
+              delayMicroseconds(20);
+              weak += gpio_get_level(GPIO_NUM_3);
+              gpio_set_pull_mode(GPIO_NUM_3, GPIO_PULLDOWN_ONLY);
+              delay(1);
+            }
+            co2logic::UsbSense usb = co2logic::usb_sense(strong, weak, 5);
+            int pct = co2logic::battery_percent_smoothed(rtc_state.batt_pct, raw_pct, usb.power);
+            ESP_LOGI("batt", "V=%.3f pct=%d (raw %d) usb host=%d power=%d (gpio3 strong=%d/5 weak=%d/5)",
+                     v, pct, raw_pct, usb.host, usb.power, strong, weak);
             id(battery_pct) = pct;
-            id(is_usb_plugged) = usb;
-            id(is_charging) = usb;
+            // The weak read is not yet confirmed on the device: any USB power
+            // shows the bolt and lifts the low-battery rules, but only a
+            // computer keeps the device awake. Once the weak read stays 0/5
+            // on battery, is_usb_plugged can take usb.power as well.
+            id(is_usb_plugged) = usb.host;
+            id(is_charging) = usb.power;
             id(last_battery_voltage) = v;
             // Persist battery state in RTC (survives deep sleep)
             rtc_state.batt_pct = pct;
@@ -563,8 +578,9 @@ display:
         // === LAYOUT 1: CO2 history graph from RTC buffer ===
         const int GT = 16, GB = 75;   // graph top/bottom y pixel
         const int GH = GB - GT;       // 59px height
-        const int GW = 249;           // graph width (x: 0..249)
-        const int CO2_MIN = 390, CO2_MAX = 1800;
+        const int GW = 249;           // graph box width (x: 0..249)
+        const int PW = 220;           // plot width: x = 220 is "now"; the strip
+                                      // right of it holds the ppm scale labels
         const int WINDOW_S = 3600;    // 1 h window
 
         // Graph border
@@ -573,29 +589,62 @@ display:
         if (rtc_state.count == 0) {
           it.print(30, 40, id(font_medium), "Loading...");
         } else {
-          // Grid: dotted vertical + dotted horizontal
+          int pts = rtc_state.count < RTC_GRAPH_POINTS ? rtc_state.count : RTC_GRAPH_POINTS;
+
+          // Auto-zoom: fit the y-axis to the readings on the chart (the hour
+          // plus the first point past it, whose line is cut at the left
+          // edge), walking the buffer exactly like the drawing loop below
+          int vmin = 1 << 30, vmax = 0;
+          {
+            long age = 0;
+            for (int i = 0; i < pts; i++) {
+              if (i > 0) age += rtc_get_step_at(i - 1);
+              float cv = rtc_get_co2_at(i);
+              if (cv <= 0.0f) continue;
+              if ((int) cv < vmin) vmin = (int) cv;
+              if ((int) cv > vmax) vmax = (int) cv;
+              if (co2logic::graph_x_for_age(age, PW, WINDOW_S) < 0) break;
+            }
+          }
+          co2logic::GraphRange r = co2logic::graph_auto_range(vmin, vmax);
+
+          // Grid: dotted quarter-hour verticals; dotted horizontals at round
+          // ppm values, each labelled in the strip right of the plot
           for (int g = 1; g <= 3; g++) {
-            int gx = g * GW / 4;
+            int gx = g * PW / 4;
             for (int dy = GT; dy < GB; dy += 4) it.line(gx, dy, gx, dy + 1);
-            int gy = GT + g * GH / 4;
-            for (int dx = 0; dx < GW; dx += 4) it.line(dx, gy, dx + 1, gy);
+          }
+          for (int v = r.lo + r.step; v < r.hi; v += r.step) {
+            int gy = co2logic::graph_y_for_ppm(v, GT, GB, r.lo, r.hi);
+            if (v != co2logic::CO2_NORM_PPM) {
+              for (int dx = 0; dx < PW; dx += 4) it.line(dx, gy, dx + 1, gy);
+            }
+            it.printf(GW - 2, gy, id(font_tiny), TextAlign::CENTER_RIGHT, "%d", v);
+          }
+          // Norm line (1000 ppm): 2 px dashes, heavier than the dotted grid;
+          // only when the zoomed range reaches it
+          if (r.lo < co2logic::CO2_NORM_PPM && co2logic::CO2_NORM_PPM < r.hi) {
+            int ny = co2logic::graph_y_for_ppm(co2logic::CO2_NORM_PPM, GT, GB, r.lo, r.hi);
+            for (int dx = 0; dx < PW; dx += 9) {
+              int w = PW - dx < 6 ? PW - dx : 6;
+              it.filled_rectangle(dx, ny, w, 2);
+            }
           }
 
           // Draw CO2 history: dots + straight lines between points
           // Use per-point stored intervals for correct time positioning
           int prev_x = -1, prev_y = -1;
-          int pts = rtc_state.count < RTC_GRAPH_POINTS ? rtc_state.count : RTC_GRAPH_POINTS;
           long cumulative_secs = 0;
           for (int i = 0; i < pts; i++) {
             // Advance time BEFORE checking value — a skipped point
             // must still consume its time slot on the axis
             if (i > 0) cumulative_secs += rtc_get_step_at(i - 1);
-            int x = co2logic::graph_x_for_age(cumulative_secs, GW, WINDOW_S);
+            int x = co2logic::graph_x_for_age(cumulative_secs, PW, WINDOW_S);
 
             float cv = rtc_get_co2_at(i);  // i=0 newest, i=pts-1 oldest
             if (cv <= 0.0f) continue;  // skip invalid but time already advanced
 
-            int y = co2logic::graph_y_for_ppm((int)cv, GT, GB, CO2_MIN, CO2_MAX);
+            int y = co2logic::graph_y_for_ppm((int)cv, GT, GB, r.lo, r.hi);
 
             if (x < 0) {
               // Older than the 1 h window: draw the line towards it, cut at
@@ -641,7 +690,7 @@ display:
         // clock drifts across long deep sleep (no SNTP re-sync in WiFi-OFF)
         // and e-ink is static between wakes, so any "ago" rendered at draw
         // time would always read ~0s. Replaced by LOW BATT below 3.40 V.
-        if (co2logic::battery_critical(id(last_battery_voltage), id(is_usb_plugged))) {
+        if (co2logic::battery_critical(id(last_battery_voltage), id(is_charging))) {
           it.print(0, 99, id(font_small), "LOW BATT");
         } else {
           it.print(0, 99, id(font_small), co2logic::interval_label(id(update_interval_secs)));
@@ -696,6 +745,11 @@ font:
   - file: "fonts/TerminusTTF-Bold-4.46.0.ttf"
     id: font_medium
     size: 18
+  # Chart scale labels: digits only, keeps the flash cost tiny
+  - file: "fonts/TerminusTTF-Bold-4.46.0.ttf"
+    id: font_tiny
+    size: 12
+    glyphs: "0123456789"
   - file: "fonts/materialdesignicons-webfont.ttf"
     id: font_mdi
     size: 14

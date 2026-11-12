@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #define RTC_DATA_ATTR
 #include "../co2-sensor/co2_logic.h"
@@ -120,6 +121,18 @@ static void test_usb_and_critical() {
   CHECK(!usb_present_from_samples(0, 5));
   CHECK(!usb_present_from_samples(0, 0));
 
+  // Two-way GPIO3 read: strong high = computer, weak high only = wall charger
+  UsbSense pc = usb_sense(5, 5, 5);
+  CHECK(pc.host && pc.power);
+  UsbSense charger = usb_sense(0, 5, 5);
+  CHECK(!charger.host && charger.power);
+  UsbSense unplugged = usb_sense(0, 0, 5);
+  CHECK(!unplugged.host && !unplugged.power);
+  UsbSense noise = usb_sense(0, 2, 5);  // a minority of weak highs is noise
+  CHECK(!noise.host && !noise.power);
+  UsbSense glitch = usb_sense(5, 0, 5);  // a computer always counts as power
+  CHECK(glitch.host && glitch.power);
+
   CHECK(battery_critical(3.39f, false));
   CHECK(!battery_critical(3.39f, true));    // charging: never critical
   CHECK(!battery_critical(3.40f, false));
@@ -232,6 +245,50 @@ static void test_display_helpers() {
     CHECK(y >= GT && y <= GB);
     prev_y = y;
   }
+}
+
+static void test_graph_auto_range() {
+  GraphRange r = graph_auto_range(470, 570);  // good air: zoomed in
+  CHECK_EQ(r.lo, 300);
+  CHECK_EQ(r.hi, 700);
+  CHECK_EQ(r.step, 100);
+  r = graph_auto_range(640, 1150);  // stuffy room: the norm is a grid line
+  CHECK_EQ(r.lo, 500);
+  CHECK_EQ(r.hi, 1250);
+  CHECK_EQ(r.step, 250);
+  CHECK(r.lo < CO2_NORM_PPM && CO2_NORM_PPM < r.hi);
+  CHECK_EQ((CO2_NORM_PPM - r.lo) % r.step, 0);
+  r = graph_auto_range(850, 850);  // flat: minimum span
+  CHECK_EQ(r.lo, 700);
+  CHECK_EQ(r.hi, 1000);
+  CHECK_EQ(r.step, 100);
+  r = graph_auto_range(420, 2500);  // party: coarse steps, never below 0
+  CHECK_EQ(r.lo, 0);
+  CHECK_EQ(r.hi, 3000);
+  CHECK_EQ(r.step, 1000);
+  r = graph_auto_range(1 << 30, 0);  // no readings
+  CHECK_EQ(r.lo, 250);
+  CHECK_EQ(r.hi, 1250);
+  CHECK_EQ(r.step, 250);
+
+  // Flat data sits in the middle
+  for (int v : {420, 600, 850, 1234, 2000}) {
+    r = graph_auto_range(v, v);
+    CHECK_RANGE((v - r.lo) * 100 / (r.hi - r.lo), 40, 60);
+  }
+
+  // Any data: covered, at least the minimum span, both ends on the step,
+  // 3-4 bands so the scale labels never crowd, never negative
+  int bad = 0;
+  for (int mn = 0; mn <= 5000; mn += 7)
+    for (int mx = mn; mx <= mn + 5000; mx += 13) {
+      GraphRange g = graph_auto_range(mn, mx);
+      int bands = (g.hi - g.lo) / g.step;
+      if (g.lo > mn || g.hi < mx || g.hi - g.lo < GRAPH_MIN_SPAN || g.lo < 0 ||
+          g.lo % g.step != 0 || g.hi % g.step != 0 || bands < 3 || bands > GRAPH_MAX_BANDS)
+        bad++;
+    }
+  CHECK_EQ(bad, 0);
 }
 
 static void test_graph_left_edge() {
@@ -490,6 +547,7 @@ int main() {
   test_measurement_due();
   test_button_logic();
   test_display_helpers();
+  test_graph_auto_range();
   test_graph_left_edge();
   test_battery_icon();
   test_bthome();

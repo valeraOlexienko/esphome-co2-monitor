@@ -57,6 +57,25 @@ inline bool usb_present_from_samples(int high_count, int total) {
   return total > 0 && high_count * 2 > total;
 }
 
+// GPIO3 is read two ways at every battery read:
+//  - strong: with the ESP32 pull-down (~45 kOhm) on. Only a CP2104 that a
+//    computer has enumerated drives TXD high against it.
+//  - weak: pulled low, released for ~20 us, then read. Without a host (wall
+//    charger) the CP2104 stays in USB suspend from power-up (datasheet,
+//    section 5), where TXD is not driven; its weak internal pull-up (25 uA
+//    typ) lifts the released line within a few us but loses to the pull-down
+//    (~1.1 V). Unplugged, the CP2104 is unpowered and nothing lifts the line;
+//    pin leakage would need on the order of a millisecond.
+// host = a computer is attached; power = any USB supply, computer or charger.
+struct UsbSense {
+  bool host;
+  bool power;
+};
+inline UsbSense usb_sense(int strong_high, int weak_high, int total) {
+  bool host = usb_present_from_samples(strong_high, total);
+  return {host, host || usb_present_from_samples(weak_high, total)};
+}
+
 // True when the cell is below the usable floor and nothing is charging it.
 // Requires a real reading (v > 0.5 V) so a cold boot without one is never
 // treated as critical.
@@ -135,6 +154,52 @@ inline int graph_y_for_ppm(int ppm, int gt, int gb, int co2_min, int co2_max) {
   if (ppm < co2_min) ppm = co2_min;
   if (ppm > co2_max) ppm = co2_max;
   return gb - (ppm - co2_min) * (gb - gt) / (co2_max - co2_min);
+}
+
+// Reference line on the chart: the widely used 1000 ppm indoor limit. It is a
+// multiple of every grid step up to 1000, so on any chart narrower than
+// ~4000 ppm it sits on a labelled grid line.
+static const int CO2_NORM_PPM = 1000;
+
+// Chart y-axis fitted to the readings shown (auto-zoom). The range covers the
+// data plus 10% headroom and spans at least GRAPH_MIN_SPAN ppm, so sensor
+// noise (~10 ppm) does not look like a swing; flat data sits in the middle.
+// Both ends snap to a grid step chosen so there are at most GRAPH_MAX_BANDS
+// bands, which keeps the 12 px scale labels apart on the 59 px chart.
+// min_ppm > max_ppm means no readings and gives a range around 400..1000.
+static const int GRAPH_MIN_SPAN = 300;
+static const int GRAPH_MAX_BANDS = 4;
+struct GraphRange {
+  int lo;
+  int hi;
+  int step;
+};
+inline GraphRange graph_auto_range(int min_ppm, int max_ppm) {
+  if (min_ppm > max_ppm) {
+    min_ppm = 400;
+    max_ppm = CO2_NORM_PPM;
+  }
+  int span = max_ppm - min_ppm;
+  int pad = (span < GRAPH_MIN_SPAN ? GRAPH_MIN_SPAN : span) / 10;
+  int lo = min_ppm - pad, hi = max_ppm + pad;
+  int extra = GRAPH_MIN_SPAN - (hi - lo);
+  if (extra > 0) {
+    lo -= extra / 2;
+    hi += extra - extra / 2;
+  }
+  if (lo < 0) {
+    hi -= lo;
+    lo = 0;
+  }
+  static const int STEPS[] = {50, 100, 200, 250, 500, 1000, 2000, 5000, 10000, 20000};
+  GraphRange r = {0, 0, 0};
+  for (int s : STEPS) {
+    r.step = s;
+    r.lo = lo / s * s;
+    r.hi = (hi + s - 1) / s * s;
+    if ((r.hi - r.lo) / s <= GRAPH_MAX_BANDS) break;
+  }
+  return r;
 }
 
 // The oldest point inside the window rarely sits on the left edge: in deep

@@ -58,7 +58,7 @@ Large CO2 reading with temperature and humidity below.
 ![E-ink CO2 monitor screen showing 847 ppm CO2, 21.3 °C and 48% humidity, WiFi connected and charging](co2-sensor/layout0.png)
 
 ### 1-hour CO2 chart
-CO2 history for the last hour with 2px lines, 5x5 dots, a dotted grid and the current readings below.
+CO2 history for the last hour with 2px lines and 5x5 dots, the current readings below. The y-axis zooms to the readings on the chart (at least 300 ppm tall, round steps labelled on the right), and a dashed line marks 1000 ppm whenever the range reaches it.
 
 ![E-ink CO2 monitor screen with a 1-hour CO2 history chart and 847 ppm, 21.3 °C, 48% humidity](co2-sensor/layout1.png)
 
@@ -102,11 +102,11 @@ From deep sleep the chip is off, so a double click cannot be detected. Instead:
 - A safety net sleeps the device after 45 s even if the sensor read fails
 - BLE radio is OFF during sleep
 - Below 3.40 V the device shows `LOW BATT` and sleeps for an hour at a time
-- While USB is plugged in the device stays awake and keeps measuring on the interval
+- Connected to a computer, the device stays awake and keeps measuring on the interval; on a plain USB charger it shows the bolt and keeps its normal sleep cycle
 - Battery life: days to weeks depending on interval
 
 ### Battery and charging detection
-The battery divider on GPIO35 measures the cell itself, so the voltage alone cannot tell whether USB is plugged in (the TP4054 charger never lifts the cell above 4.2 V). USB presence is read from GPIO3 (U0RXD) instead: the board's CP2104 USB-serial chip is powered only by USB and holds that line high while plugged in. The percentage uses a Li-ion open-circuit curve with 3.40 V as empty, which is where this board's regulator stops working, and is lightly smoothed across wakes using RTC memory (no flash writes).
+The battery divider on GPIO35 measures the cell itself, so the voltage alone cannot tell whether USB is plugged in (the TP4054 charger never lifts the cell above 4.2 V). USB presence is read from GPIO3 (U0RXD) instead: the board's CP2104 USB-serial chip is powered only by USB and drives that line high once a computer has enumerated it. A plain charger never enumerates it, so the chip stays in USB suspend and only lifts the line through a weak pull-up; the firmware catches that by also reading the line with its pull-down released for 20 µs. The percentage uses a Li-ion open-circuit curve with 3.40 V as empty, which is where this board's regulator stops working, and is lightly smoothed across wakes using RTC memory (no flash writes).
 
 ## Home Assistant and Apple Home integration
 
@@ -184,7 +184,7 @@ The device broadcasts [BTHome v2](https://bthome.io/) service data, unencrypted,
 
 ## Tests
 
-The pure logic (battery curve and smoothing, USB detection, charging icon, graph timing and geometry, BTHome packet, RTC ring buffer) lives in `co2-sensor/co2_logic.h` and `co2-sensor/rtc_graph.h` and is covered by host unit tests that need only a C++17 compiler:
+The pure logic (battery curve and smoothing, USB detection, charging icon, graph timing, geometry and auto-zoom, BTHome packet, RTC ring buffer) lives in `co2-sensor/co2_logic.h` and `co2-sensor/rtc_graph.h` and is covered by host unit tests that need only a C++17 compiler:
 
 ```bash
 make -C tests test
@@ -211,7 +211,7 @@ Sensirion specifies the SCD41 at ±40 to 50 ppm plus 2.5 to 5% of the reading, d
 - `Error starting measurements` three times right after boot: expected. The ESPHome SCD4x driver starts a measurement by itself at the end of its setup, so the firmware's own trigger hits a busy sensor; the reading that follows 5 s later is valid.
 - The chart cleared: only a power-on does that, i.e. unplugging the battery or pressing the RST button. Reboots, OTA updates and deep sleep keep it.
 - `LOW BATT` in the footer: the cell is below 3.40 V, the device sleeps for an hour at a time until charged.
-- No lightning bolt while charging from a plain USB charger: USB presence is read from the USB-serial chip's TX line; check the `batt:` log line (`gpio3 hi=N/5`) over serial. A reading of 0/5 on a charger means that supply does not drive the line and the bolt only works on a computer port.
+- No lightning bolt while charging from a plain USB charger: USB presence is read from the USB-serial chip's TX line; check the `batt:` log line (`gpio3 strong=N/5 weak=N/5`) over WiFi. On a charger expect strong 0/5 and weak 5/5; weak 0/5 there means the CP2104 holds the line low in suspend and the bolt can only work on a computer port. On battery both must read 0/5.
 - Watching sleep mode over serial: set `usb_keeps_awake: "false"` in `local.yaml`, flash, double-click to WiFi OFF, and keep the USB cable attached.
 
 ## Case
