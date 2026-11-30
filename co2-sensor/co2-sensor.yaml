@@ -16,8 +16,8 @@ esphome:
           gpio_hold_dis(GPIO_NUM_17);
           gpio_deep_sleep_hold_dis();
           // USB presence sense: the CP2104 USB bridge is bus-powered and drives
-          // U0RXD (GPIO3) HIGH only while USB is plugged. Pull the pin down so it
-          // reads LOW otherwise. (Re-applied every boot: GPIO config is lost in sleep.)
+          // U0RXD (GPIO3) HIGH once a computer has enumerated it. Pull the pin
+          // down so it reads LOW otherwise. (Re-applied every boot: GPIO config is lost in sleep.)
           gpio_set_pull_mode(GPIO_NUM_3, GPIO_PULLDOWN_ONLY);
           // Diagnostic: capture reset cause + pre-validate RTC state.
           // The state lives in .rtc_noinit, so it survives OTA, esp_restart,
@@ -473,29 +473,17 @@ sensor:
             float v = x;
             // Curve, smoothing and USB detection live in co2_logic.h (unit-tested)
             int raw_pct = co2logic::battery_percent_from_voltage(v);
-            // GPIO3 read two ways (co2logic::usb_sense): with the pull-down a
-            // computer drives it high; released for 20 us after being pulled
-            // low, a wall charger's suspended CP2104 lifts it weakly
-            int strong = 0, weak = 0;
-            for (int i = 0; i < 5; i++) { strong += gpio_get_level(GPIO_NUM_3); delay(1); }
-            for (int i = 0; i < 5; i++) {
-              gpio_set_pull_mode(GPIO_NUM_3, GPIO_FLOATING);
-              delayMicroseconds(20);
-              weak += gpio_get_level(GPIO_NUM_3);
-              gpio_set_pull_mode(GPIO_NUM_3, GPIO_PULLDOWN_ONLY);
-              delay(1);
-            }
-            co2logic::UsbSense usb = co2logic::usb_sense(strong, weak, 5);
-            int pct = co2logic::battery_percent_smoothed(rtc_state.batt_pct, raw_pct, usb.power);
-            ESP_LOGI("batt", "V=%.3f pct=%d (raw %d) usb host=%d power=%d (gpio3 strong=%d/5 weak=%d/5)",
-                     v, pct, raw_pct, usb.host, usb.power, strong, weak);
+            // GPIO3 with the pull-down on: high only while a computer has
+            // enumerated the CP2104. A wall charger reads like battery and
+            // shows no bolt (co2logic::usb_present_from_samples).
+            int hi = 0;
+            for (int i = 0; i < 5; i++) { hi += gpio_get_level(GPIO_NUM_3); delay(1); }
+            bool usb = co2logic::usb_present_from_samples(hi, 5);
+            int pct = co2logic::battery_percent_smoothed(rtc_state.batt_pct, raw_pct, usb);
+            ESP_LOGI("batt", "V=%.3f pct=%d (raw %d) usb=%d (gpio3 hi=%d/5)", v, pct, raw_pct, usb, hi);
             id(battery_pct) = pct;
-            // The weak read is not yet confirmed on the device: any USB power
-            // shows the bolt and lifts the low-battery rules, but only a
-            // computer keeps the device awake. Once the weak read stays 0/5
-            // on battery, is_usb_plugged can take usb.power as well.
-            id(is_usb_plugged) = usb.host;
-            id(is_charging) = usb.power;
+            id(is_usb_plugged) = usb;
+            id(is_charging) = usb;
             id(last_battery_voltage) = v;
             // Persist battery state in RTC (survives deep sleep)
             rtc_state.batt_pct = pct;
@@ -514,6 +502,32 @@ interval:
               return co2logic::measurement_due(millis() / 1000, id(last_trigger_time), id(update_interval_secs));
           then:
             - lambda: id(last_trigger_time) = millis() / 1000;
+            - component.update: battery_voltage
+            - component.update: scd4x_sensor
+  # Plug/unplug while awake: poll GPIO3 (same read as the battery lambda) and,
+  # on a confirmed change, measure right away so the bolt and the stay-awake
+  # decision follow in ~10 s (co2logic::usb_poll_triggers). The battery read
+  # still sets the flags and the CO2 chain still decides about sleep, so an
+  # unplug in WiFi-off mode sleeps through the normal path; sleep_guard covers
+  # a failed SCD41 read there. In deep sleep the chip is off and GPIO3 cannot
+  # wake it, so a plug then shows at the next wake.
+  - interval: 3s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (!id(wifi_enabled) && !(id(usb_keeps_awake) && id(is_usb_plugged))) return false;
+              static co2logic::UsbPoll poll = {0, -1};
+              int hi = 0;
+              for (int i = 0; i < 5; i++) { hi += gpio_get_level(GPIO_NUM_3); delay(1); }
+              bool usb = co2logic::usb_present_from_samples(hi, 5);
+              if (!co2logic::usb_poll_triggers(poll, usb, id(is_usb_plugged), millis() / 1000,
+                                               id(last_trigger_time))) return false;
+              ESP_LOGI("usb", "USB %s (gpio3 hi=%d/5) - measuring now", usb ? "plugged" : "unplugged", hi);
+              return true;
+          then:
+            - lambda: id(last_trigger_time) = millis() / 1000;
+            - script.execute: sleep_guard
             - component.update: battery_voltage
             - component.update: scd4x_sensor
   # Periodic echo of last-wipe diagnostic (every 10 min, only if a wipe was seen)

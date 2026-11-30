@@ -121,17 +121,35 @@ static void test_usb_and_critical() {
   CHECK(!usb_present_from_samples(0, 5));
   CHECK(!usb_present_from_samples(0, 0));
 
-  // Two-way GPIO3 read: strong high = computer, weak high only = wall charger
-  UsbSense pc = usb_sense(5, 5, 5);
-  CHECK(pc.host && pc.power);
-  UsbSense charger = usb_sense(0, 5, 5);
-  CHECK(!charger.host && charger.power);
-  UsbSense unplugged = usb_sense(0, 0, 5);
-  CHECK(!unplugged.host && !unplugged.power);
-  UsbSense noise = usb_sense(0, 2, 5);  // a minority of weak highs is noise
-  CHECK(!noise.host && !noise.power);
-  UsbSense glitch = usb_sense(5, 0, 5);  // a computer always counts as power
-  CHECK(glitch.host && glitch.power);
+  // Plug while awake (flag false): the second disagreeing poll triggers
+  UsbPoll p = {0, -1};
+  CHECK(!usb_poll_triggers(p, true, false, 100, 50));
+  CHECK(usb_poll_triggers(p, true, false, 103, 50));
+  // The measurement it started sets the flag; agreement re-arms
+  CHECK(!usb_poll_triggers(p, true, true, 106, 103));
+  // Unplug soon after: waits out the busy window, then triggers
+  CHECK(!usb_poll_triggers(p, false, true, 109, 103));
+  CHECK(!usb_poll_triggers(p, false, true, 112, 103));
+  CHECK(usb_poll_triggers(p, false, true, 123, 103));
+  // A single glitch never triggers
+  p = {0, -1};
+  CHECK(!usb_poll_triggers(p, true, false, 200, 50));
+  CHECK(!usb_poll_triggers(p, false, false, 203, 50));
+  CHECK(!usb_poll_triggers(p, true, false, 206, 50));
+  CHECK(!usb_poll_triggers(p, false, false, 209, 50));
+  // Boot: last trigger 0 and the clock still small, so nothing fires before
+  // the boot measurement has had its window
+  p = {0, -1};
+  CHECK(!usb_poll_triggers(p, true, false, 3, 0));
+  CHECK(!usb_poll_triggers(p, true, false, 6, 0));
+  // The battery read disagrees with the poll (flag stays false): one trigger,
+  // then no measurement every busy window
+  p = {0, -1};
+  int fired = 0;
+  uint32_t last = 50;
+  for (uint32_t t = 100; t < 1000; t += 3)
+    if (usb_poll_triggers(p, true, false, t, last)) { fired++; last = t; }
+  CHECK_EQ(fired, 1);
 
   CHECK(battery_critical(3.39f, false));
   CHECK(!battery_critical(3.39f, true));    // charging: never critical

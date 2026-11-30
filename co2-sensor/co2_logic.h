@@ -50,30 +50,47 @@ inline int battery_percent_smoothed(int prev_pct, int raw_pct, bool on_usb) {
   return prev_pct + step;
 }
 
-// USB presence from repeated reads of GPIO3 (U0RXD). The CP2104 USB bridge is
-// bus-powered and holds that line HIGH only while USB is plugged; with the
-// internal pull-down it reads LOW otherwise. Majority of samples decides.
+// USB presence from repeated reads of GPIO3 (U0RXD) with the ESP32 pull-down
+// (~45 kOhm) on. The bus-powered CP2104 USB bridge drives that line HIGH
+// against it only once a computer has enumerated it; otherwise it reads LOW.
+// Majority of samples decides. A wall charger reads like battery: the CP2104
+// stays in USB suspend and the line stays low. Reading the line ~20 us after
+// releasing the pull-down is no way round that: on the device it read 5/5 high
+// on battery too (2026-11-30, cause not identified), so it cannot be used.
 inline bool usb_present_from_samples(int high_count, int total) {
   return total > 0 && high_count * 2 > total;
 }
 
-// GPIO3 is read two ways at every battery read:
-//  - strong: with the ESP32 pull-down (~45 kOhm) on. Only a CP2104 that a
-//    computer has enumerated drives TXD high against it.
-//  - weak: pulled low, released for ~20 us, then read. Without a host (wall
-//    charger) the CP2104 stays in USB suspend from power-up (datasheet,
-//    section 5), where TXD is not driven; its weak internal pull-up (25 uA
-//    typ) lifts the released line within a few us but loses to the pull-down
-//    (~1.1 V). Unplugged, the CP2104 is unpowered and nothing lifts the line;
-//    pin leakage would need on the order of a millisecond.
-// host = a computer is attached; power = any USB supply, computer or charger.
-struct UsbSense {
-  bool host;
-  bool power;
+// While awake, GPIO3 is polled between measurements so plugging or unplugging
+// a computer shows within seconds instead of at the next interval. A change
+// only triggers the normal measurement: the battery read stays the one place
+// that sets the USB flags, and the CO2 chain the one way into deep sleep.
+// It triggers when
+//  - USB_POLL_CONFIRM polls in a row disagree with the flag (no single glitch),
+//  - no measurement chain may still be running (USB_POLL_BUSY_S after the last
+//    trigger covers the 5 s SCD41 read, the e-paper BUSY waits and 5 s on air),
+//  - it has not already triggered for this level: if the battery read then
+//    disagrees with the poll, the two cannot ping-pong a measurement every
+//    window; the next agreement re-arms it.
+static const int USB_POLL_CONFIRM = 2;
+static const uint32_t USB_POLL_BUSY_S = 20;
+struct UsbPoll {
+  int streak;   // polls in a row that disagree with the flag
+  int pending;  // level a measurement was triggered for, -1 = none
 };
-inline UsbSense usb_sense(int strong_high, int weak_high, int total) {
-  bool host = usb_present_from_samples(strong_high, total);
-  return {host, host || usb_present_from_samples(weak_high, total)};
+inline bool usb_poll_triggers(UsbPoll &p, bool polled, bool flag, uint32_t now_s,
+                              uint32_t last_trigger_s) {
+  if (polled == flag) {
+    p.streak = 0;
+    p.pending = -1;
+    return false;
+  }
+  if (p.streak < USB_POLL_CONFIRM) p.streak++;
+  if (p.streak < USB_POLL_CONFIRM) return false;
+  if (p.pending == (int) polled) return false;
+  if (now_s - last_trigger_s < USB_POLL_BUSY_S) return false;
+  p.pending = (int) polled;
+  return true;
 }
 
 // True when the cell is below the usable floor and nothing is charging it.

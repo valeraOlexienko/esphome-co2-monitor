@@ -68,7 +68,7 @@ The history is kept in the ESP32's RTC memory in a section the bootloader never 
 Interval label (`1m` / `2m` / `5m` / `10m`, or `LOW BATT` below 3.40 V) + WiFi icon + BLE icon + battery % with icon.
 
 - WiFi icon: crossed-out = WiFi mode off, icon = connected, blank = WiFi on but not connected yet
-- Lightning bolt on the battery = USB plugged in (detected via the USB-serial chip, see below)
+- Lightning bolt on the battery = connected to a computer (detected via the USB-serial chip; a plain charger shows none, see below). While the device is awake it notices a plug or unplug within about 10 s; from deep sleep it shows at the next wake
 
 ## Button controls
 
@@ -102,11 +102,11 @@ From deep sleep the chip is off, so a double click cannot be detected. Instead:
 - A safety net sleeps the device after 45 s even if the sensor read fails
 - BLE radio is OFF during sleep
 - Below 3.40 V the device shows `LOW BATT` and sleeps for an hour at a time
-- Connected to a computer, the device stays awake and keeps measuring on the interval; on a plain USB charger it shows the bolt and keeps its normal sleep cycle
+- Connected to a computer, the device stays awake and keeps measuring on the interval; on a plain USB charger it charges but shows no bolt and keeps its normal sleep cycle
 - Battery life: days to weeks depending on interval
 
 ### Battery and charging detection
-The battery divider on GPIO35 measures the cell itself, so the voltage alone cannot tell whether USB is plugged in (the TP4054 charger never lifts the cell above 4.2 V). USB presence is read from GPIO3 (U0RXD) instead: the board's CP2104 USB-serial chip is powered only by USB and drives that line high once a computer has enumerated it. A plain charger never enumerates it, so the chip stays in USB suspend and only lifts the line through a weak pull-up; the firmware catches that by also reading the line with its pull-down released for 20 µs. The percentage uses a Li-ion open-circuit curve with 3.40 V as empty, which is where this board's regulator stops working, and is lightly smoothed across wakes using RTC memory (no flash writes).
+The battery divider on GPIO35 measures the cell itself, so the voltage alone cannot tell whether USB is plugged in (the TP4054 charger never lifts the cell above 4.2 V). USB presence is read from GPIO3 (U0RXD) instead: the board's CP2104 USB-serial chip is powered only by USB and drives that line high once a computer has enumerated it. A plain charger never enumerates it, so the bolt only shows on a computer port. Reading the line shortly after releasing the pull-down was tried and does not work on this board: it reads high on battery too. The percentage uses a Li-ion open-circuit curve with 3.40 V as empty, which is where this board's regulator stops working, and is lightly smoothed across wakes using RTC memory (no flash writes).
 
 ## Home Assistant and Apple Home integration
 
@@ -211,7 +211,7 @@ Sensirion specifies the SCD41 at ±40 to 50 ppm plus 2.5 to 5% of the reading, d
 - `Error starting measurements` three times right after boot: expected. The ESPHome SCD4x driver starts a measurement by itself at the end of its setup, so the firmware's own trigger hits a busy sensor; the reading that follows 5 s later is valid.
 - The chart cleared: only a power-on does that, i.e. unplugging the battery or pressing the RST button. Reboots, OTA updates and deep sleep keep it.
 - `LOW BATT` in the footer: the cell is below 3.40 V, the device sleeps for an hour at a time until charged.
-- No lightning bolt while charging from a plain USB charger: USB presence is read from the USB-serial chip's TX line; check the `batt:` log line (`gpio3 strong=N/5 weak=N/5`) over WiFi. On a charger expect strong 0/5 and weak 5/5; weak 0/5 there means the CP2104 holds the line low in suspend and the bolt can only work on a computer port. On battery both must read 0/5.
+- No lightning bolt while charging from a plain USB charger: expected. USB presence comes from the USB-serial chip's TX line, which goes high only once a computer has enumerated the chip (`batt:` log line, `gpio3 hi=N/5`). The cell still charges. A bolt on a charger would need a wire from the TP4054 CHRG pin to a free GPIO.
 - Watching sleep mode over serial: set `usb_keeps_awake: "false"` in `local.yaml`, flash, double-click to WiFi OFF, and keep the USB cable attached.
 
 ## Case
